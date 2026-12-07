@@ -20,10 +20,22 @@ docker build -t open-health-dashboard .                                    # CI 
 podman build --build-arg CARGO_PROFILE_RELEASE_LTO=thin -t open-health-dashboard .  # 2 GiB VM
 ```
 
-`.github/workflows/dashboard-image.yml` builds it for `linux/amd64` on every PR and
-pushes `ghcr.io/<owner>/open-health-dashboard:{sha-<short>,latest}` from `main`. To
-add arm64 (a Pi or Ampere cluster), run the workflow manually with
-`platforms=linux/amd64,linux/arm64`. The arm64 build runs under emulation, so it is slow.
+`.github/workflows/dashboard-image.yml` builds `linux/amd64` and pushes to
+`ghcr.io/<owner>/open-health-dashboard`:
+
+| Trigger | Tags |
+|---|---|
+| push to any branch (image-affecting paths) | `:<full commit SHA>`, `:dev` |
+| tag `v1.2.3` | `:1.2.3`, `:1.2`, `:1`, `:latest` |
+| tag `v1.3.0-rc.1` (pre-release) | `:1.3.0-rc.1` only |
+| pull request | build only, nothing pushed |
+
+`:dev` follows the newest branch build and `:latest` the newest release. In an overlay,
+pin a commit SHA or a version, not a moving tag. To cut a release:
+`git tag v0.1.0 && git push origin v0.1.0`. For arm64 (a Pi or Ampere cluster), run
+the workflow manually with `platforms=linux/amd64,linux/arm64`. The arm64 build runs
+under emulation, so it is slow. New GHCR packages are private: either make the package
+public (the image holds no data or models) or give the cluster an `imagePullSecret`.
 
 What's in the image:
 
@@ -51,7 +63,7 @@ Copy `overlays/example`. The best place for the copy is your GitOps repo, with i
 placeholders:
 
 - `health.example.com`: in the `OURA_ALLOWED_HOSTS` patch, the Gateway listener and the HTTPRoute.
-- `ghcr.io/OWNER/...` and its tag (pin `sha-<commit>` or a digest).
+- `ghcr.io/OWNER/...` and its tag (pin a version or a full commit SHA, not `:dev`/`:latest`).
 - `my-block-storage`: the data PVC **must** be block storage (Longhorn, Ceph
   RBD, …), not NFS, because SQLite WAL needs it.
 - `my-gateway-class`, `my-cluster-issuer`, and, if you use Cilium, an LB-IPAM pool

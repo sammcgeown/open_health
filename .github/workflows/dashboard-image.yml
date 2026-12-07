@@ -1,11 +1,21 @@
 name: Dashboard image
-# Builds the k8s dashboard server image (Dockerfile; docs/kubernetes-deployment.md).
-# PRs: build only. main / v* tags / manual: build and push to GHCR as
-# ghcr.io/<owner>/open-health-dashboard:{sha-<short>,latest|<tag>}.
+# Builds the k8s dashboard server image (Dockerfile; docs/kubernetes-deployment.md)
+# and pushes it to ghcr.io/<owner>/open-health-dashboard.
+#
+#   push to any branch    → :<full commit SHA>  and  :dev
+#   push tag v1.2.3       → :1.2.3  :1.2  :1  and  :latest
+#   push tag v1.3.0-rc.1  → :1.3.0-rc.1 only (pre-releases never move :latest)
+#   pull request          → build only, nothing pushed
+#
+# :dev follows the newest branch build; :latest follows the newest release. Pin
+# deployments to a commit SHA or a version, not to :dev.
+#
 # The image holds no health data and no models (.dockerignore is an allowlist).
 on:
-  pull_request:
-    paths: &paths
+  push:
+    branches: ["**"]
+    # only pushes that change what goes into the image (tag pushes ignore this)
+    paths:
       - Dockerfile
       - .dockerignore
       - Cargo.toml
@@ -14,11 +24,25 @@ on:
       - vendor/**
       - dashboard/web/**
       - tools/**
+      - apps/ios/OuraApp/NssaOps.*
+      - dna/catalog.json
       - .github/workflows/dashboard-image.yml
-  push:
-    branches: [main]
-    tags: ["v*"]
-    paths: *paths
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**
+      - vendor/**
+      - dashboard/web/**
+      - tools/**
+      - apps/ios/OuraApp/NssaOps.*
+      - dna/catalog.json
+      - .github/workflows/dashboard-image.yml
   workflow_dispatch:
     inputs:
       platforms:
@@ -49,10 +73,18 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository_owner }}/open-health-dashboard
+          # :latest is never added implicitly; the last tag line controls it.
+          #   branch builds: full commit SHA + the moving :dev tag
+          #   v1.2.3: 1.2.3, 1.2, 1 (pre-releases get only their full version)
+          #   :latest: release tags only, never pre-releases (v1.2.3-rc.1)
+          flavor: latest=false
           tags: |
-            type=sha,prefix=sha-
-            type=ref,event=tag
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=,format=long,enable=${{ github.ref_type == 'branch' }}
+            type=raw,value=dev,enable=${{ github.ref_type == 'branch' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -62,3 +94,14 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Summary
+        if: github.event_name != 'pull_request'
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          {
+            echo "### Pushed"
+            echo '```'
+            echo "$TAGS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
