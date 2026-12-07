@@ -86,15 +86,40 @@ need at least `sleepstaging_2_6_0.pt` + `sleepstaging_2_6_0_classifier.bin`,
 
 ## 4. Push data from the Mac
 
-Use the same token as the Secret. Store it in a `0600` file, never on the command line:
+Use the same token as the Secret. Keep it in a `0600` file or the Keychain, never on
+the command line:
 
 ```bash
 install -m 600 deploy/k8s/overlays/<yours>/ingest.token ~/.config/open-health/ingest.token
-oura push --server https://health.example.com --token-file ~/.config/open-health/ingest.token
+# or: security add-generic-password -s open-health-ingest -a open-health -w   (prompts)
+
+oura push  --server https://health.example.com --token-file ~/.config/open-health/ingest.token
+oura agent --server https://health.example.com --token-file … --once     # one sync → push
 ```
 
-The first push sends everything (~100k events). Later pushes are incremental and
-idempotent. Scheduling `sync → push` on the Mac is phase 4 (`oura agent` + a LaunchAgent).
+The first push sends everything (~100k+ events). After that, pushes are incremental and
+idempotent. To keep it running, install the agent as a LaunchAgent. It runs sync →
+push every 15 min, comes back after a reboot, and restarts if it crashes:
+
+```bash
+cargo build --release -p oura-cli
+deploy/macos/install-agent.sh --server https://health.example.com \
+    --token-file ~/.config/open-health/ingest.token        # or --token-keychain open-health-ingest
+tail -f ~/Library/Logs/open-health/agent.log
+deploy/macos/install-agent.sh --uninstall
+```
+
+- The installer copies `oura` to `~/Library/Application Support/open-health/` and
+  ad-hoc signs it. That binds the `Info.plist` embedded by `build.rs`, which carries
+  `NSBluetoothAlwaysUsageDescription`, so macOS asks whether **oura** may use
+  Bluetooth on the first run. Allow it. Re-running the installer after a rebuild
+  changes the signature, so macOS asks again.
+- The DB defaults to `data/oura.db`, with the ring key found next to it. The agent
+  only reads it to push and keeps no state of its own.
+- A failed sync still pushes, and a failed push is retried on the next cycle. Waits
+  run on the wall clock, so a Mac waking from sleep catches up straight away.
+- If you click Sync on a local `oura dashboard` while the agent is mid-sync, one of
+  the two misses the ring and retries on its next run.
 
 ## Checks
 

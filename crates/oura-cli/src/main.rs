@@ -27,6 +27,8 @@ mod game;
 #[cfg(feature = "ble")]
 mod motion_server;
 mod pyrunner;
+mod sync_runner;
+mod agent;
 #[cfg(feature = "ble")]
 mod viz;
 
@@ -274,7 +276,12 @@ enum Command {
         /// when the dashboard is reached through a proxy/ingress by name, e.g.
         /// `--allowed-host health.example`. Loopback is always allowed. Also settable
         /// as a comma-separated list via `$OURA_ALLOWED_HOSTS` (e.g. from a pod spec).
-        #[arg(long = "allowed-host", value_name = "HOST", env = "OURA_ALLOWED_HOSTS", value_delimiter = ',')]
+        #[arg(
+            long = "allowed-host",
+            value_name = "HOST",
+            env = "OURA_ALLOWED_HOSTS",
+            value_delimiter = ','
+        )]
         allowed_host: Vec<String>,
         /// Timezone offset (hours from UTC) for displayed times.
         #[arg(long, default_value_t = local_tz_offset_hours(), value_parser = parse_tz_offset, allow_hyphen_values = true)]
@@ -319,8 +326,48 @@ enum Command {
         server: String,
         /// File holding the ingest bearer token (read from the file, never argv; also
         /// settable via `$OURA_INGEST_TOKEN_FILE`).
-        #[arg(long, value_name = "FILE", env = "OURA_INGEST_TOKEN_FILE")]
-        token_file: PathBuf,
+        #[arg(
+            long,
+            value_name = "FILE",
+            env = "OURA_INGEST_TOKEN_FILE",
+            conflicts_with = "token_keychain"
+        )]
+        token_file: Option<PathBuf>,
+        /// macOS only: read the token from the Keychain generic password with this
+        /// service name instead of a file.
+        #[arg(long, value_name = "SERVICE")]
+        token_keychain: Option<String>,
+    },
+    /// Long-running Mac agent: every interval, sync the ring over Bluetooth into the
+    /// local DB, then push new rows to the dashboard server. Run it as a LaunchAgent
+    /// (deploy/macos/install-agent.sh). Keeps no state of its own.
+    Agent {
+        /// Base URL of the dashboard server, e.g. https://health.example.
+        #[arg(long)]
+        server: String,
+        /// File holding the ingest bearer token (also `$OURA_INGEST_TOKEN_FILE`).
+        #[arg(
+            long,
+            value_name = "FILE",
+            env = "OURA_INGEST_TOKEN_FILE",
+            conflicts_with = "token_keychain"
+        )]
+        token_file: Option<PathBuf>,
+        /// macOS only: read the token from this Keychain service instead of a file.
+        #[arg(long, value_name = "SERVICE")]
+        token_keychain: Option<String>,
+        /// Time between cycles, e.g. 15m, 1h, 900 (seconds). Minimum 60 s.
+        #[arg(long, default_value = "15m", value_parser = agent::parse_interval)]
+        interval: std::time::Duration,
+        /// Stop a sync that runs longer than this (a wedged BLE connection).
+        #[arg(long, default_value = "15m", value_parser = agent::parse_interval)]
+        sync_timeout: std::time::Duration,
+        /// Push only; don't touch Bluetooth (e.g. while another tool owns the ring).
+        #[arg(long)]
+        no_sync: bool,
+        /// Run one sync → push cycle and exit (non-zero if a step failed).
+        #[arg(long)]
+        once: bool,
     },
 }
 
@@ -463,6 +510,8 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| "warn,oura=info,btleplug=off".into()),
         )
         .with_target(false)
+        // plain text when stdout is a file (e.g. the LaunchAgent's log)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
 
     let mut cli = Cli::parse();
@@ -483,7 +532,13 @@ async fn main() -> Result<()> {
             | Command::Features { .. }
             | Command::Subscribe { .. }
     );
-    if cli.key_file.is_none() && (uses_ring || matches!(cli.command, Command::Dashboard { .. })) {
+    if cli.key_file.is_none()
+        && (uses_ring
+            || matches!(
+                cli.command,
+                Command::Dashboard { .. } | Command::Agent { .. }
+            ))
+    {
         cli.key_file = discover_key(&cli.db)?;
     }
     // Saved-data commands never need an auth key, even when one is configured.
@@ -607,19 +662,41 @@ async fn main() -> Result<()> {
         Command::Push {
             server,
             token_file,
+            token_keychain,
         } => {
-            let token = std::fs::read_to_string(token_file)
-                .with_context(|| format!("reading ingest token file {}", token_file.display()))?;
+            let token = agent::TokenSource::from_args(token_file.clone(), token_keychain.clone())?;
+            token.warn_if_exposed();
+            let token = token.read()?;
             let (db, server) = (cli.db.clone(), server.clone());
-            let summary = tokio::task::spawn_blocking(move || {
-                push::run(&db, &server, token.trim())
-            })
-            .await??;
+            let summary =
+                tokio::task::spawn_blocking(move || push::run(&db, &server, &token)).await??;
             println!(
                 "pushed {} serial(s): {} new event(s), {} new reading(s)",
                 summary.serials, summary.events_inserted, summary.readings_inserted
             );
             Ok(())
+        }
+        Command::Agent {
+            server,
+            token_file,
+            token_keychain,
+            interval,
+            sync_timeout,
+            no_sync,
+            once,
+        } => {
+            agent::run(agent::AgentOpts {
+                db: std::path::absolute(&cli.db).unwrap_or_else(|_| cli.db.clone()),
+                name: cli.name.clone(),
+                key_file: cli.key_file.clone(),
+                server: server.clone(),
+                token: agent::TokenSource::from_args(token_file.clone(), token_keychain.clone())?,
+                interval: *interval,
+                sync_timeout: *sync_timeout,
+                sync: !*no_sync,
+                once: *once,
+            })
+            .await
         }
         // This binary was built without the `ble` feature (e.g. the dashboard server
         // image): every ring command above is compiled out. The commands still parse
@@ -1740,6 +1817,26 @@ mod tests {
         .unwrap();
         let Command::Dashboard { allowed_host, .. } = cli.command else { panic!("wrong command") };
         assert_eq!(allowed_host, ["a.example", "b.example", "c.example"]);
+    }
+
+    #[test]
+    fn agent_args_parse_and_token_sources_conflict() {
+        let cli = Cli::try_parse_from([
+            "oura", "agent", "--server", "https://h", "--token-file", "t", "--interval", "1h",
+        ])
+        .unwrap();
+        let Command::Agent { interval, sync_timeout, no_sync, once, .. } = cli.command else {
+            panic!("wrong command")
+        };
+        assert_eq!(interval.as_secs(), 3600);
+        assert_eq!(sync_timeout.as_secs(), 900);
+        assert!(!no_sync && !once);
+        assert!(Cli::try_parse_from([
+            "oura", "agent", "--server", "https://h", "--token-file", "t", "--token-keychain", "k",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["oura", "agent", "--server", "https://h", "--interval", "10s"])
+            .is_err());
     }
 
     #[test]

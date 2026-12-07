@@ -1120,7 +1120,11 @@ async fn api_sync(State(st): State<AppState>) -> Response {
         Err(_) => return json_resp(&busy_json()),
     };
     let (db, name, key_file) = (st.db.clone(), st.name.clone(), st.key_file.clone());
-    match tokio::task::spawn_blocking(move || run_sync(&db, &name, key_file.as_deref())).await {
+    let sync = move || {
+        let timeout = crate::sync_runner::SYNC_TIMEOUT;
+        crate::sync_runner::run_sync(&db, &name, key_file.as_deref(), timeout)
+    };
+    match tokio::task::spawn_blocking(sync).await {
         Ok(Ok(msg)) => json_resp(&json!({ "ok": true, "message": msg })),
         Ok(Err(e)) => json_resp(&json!({ "ok": false, "message": e.to_string() })),
         Err(e) => json_resp(&json!({ "ok": false, "message": e.to_string() })),
@@ -1145,57 +1149,6 @@ async fn api_feature(State(st): State<AppState>, body: String) -> Response {
         Ok(Err(e)) => json_resp(&json!({ "ok": false, "message": e.to_string() })),
         Err(e) => json_resp(&json!({ "ok": false, "message": e.to_string() })),
     }
-}
-
-/// Drain the ring by invoking our own binary's `sync` subcommand (reuses all the
-/// BLE + cursor logic). Returns the last stdout line on success.
-///
-/// BLE scanning on macOS is flaky: the ring advertises only periodically (and not at
-/// all for a few seconds after a disconnect), so a single short scan often misses a
-/// ring that is right there. We use a longer scan window and retry the transient
-/// "no matching ring" miss a couple of times before giving up.
-fn run_sync(db: &Path, name: &str, key_file: Option<&Path>) -> Result<String> {
-    let exe = std::env::current_exe().context("locating oura binary")?;
-    let mut last = String::from("sync failed");
-    for attempt in 0..3 {
-        let mut c = Command::new(&exe);
-        c.arg("--db")
-            .arg(db)
-            .arg("--name")
-            .arg(name)
-            .arg("--scan-timeout")
-            .arg("40"); // global flag; wider than the 25 s default
-        if let Some(k) = key_file {
-            c.arg("--key-file").arg(k);
-        }
-        c.arg("sync");
-        let out = c.output().context("running `oura sync`")?;
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            return Ok(stdout.lines().last().unwrap_or("synced").trim().to_string());
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        last = stderr
-            .lines()
-            .last()
-            .unwrap_or("sync failed")
-            .trim()
-            .to_string();
-        // only a scan miss is worth retrying; a real error (auth, etc.) is not
-        let transient = {
-            let l = last.to_lowercase();
-            l.contains("no matching")
-                || l.contains("not found")
-                || l.contains("no device")
-                || l.contains("timed out")
-                || l.contains("timeout")
-        };
-        if !transient || attempt == 2 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(2));
-    }
-    Err(anyhow!("{last}"))
 }
 
 /// How long one dashboard live heart-rate session streams (the page can stop it early).

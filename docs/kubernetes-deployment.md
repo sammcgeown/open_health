@@ -1,8 +1,8 @@
 # Design: dashboard on Kubernetes, ring sync on the Mac
 
-Status: **phases 1–3 implemented** (server hardening, ingest + `oura push`, image +
-manifests; runbook: [`deploy/k8s/README.md`](../deploy/k8s/README.md)). Phases 4–6
-are still proposals. None of it changes how the local `oura dashboard` works.
+Status: **phases 1–4 implemented** (server hardening, ingest + `oura push`, image +
+manifests, `oura agent` + LaunchAgent; runbook:
+[`deploy/k8s/README.md`](../deploy/k8s/README.md)). Phases 5–6 are still proposals. None of it changes how the local `oura dashboard` works.
 
 ## Goal
 
@@ -254,7 +254,16 @@ Both read from local directories (`OURA_BLOOD_FILES`, `OURA_DNA_FILES`), and
    - The NSSA C ops are compiled in the image, since there's no compiler at runtime.
    - `/app/dna/scores` is a PVC subPath because `dna_dir()` is fixed to the repo root.
    - The illness runner now honours `OURA_MODELS_DIR`.
-4. **`oura agent` + LaunchAgent plist**, scheduled sync → push.
+4. ✅ **`oura agent` + LaunchAgent plist**, scheduled sync → push
+   (`deploy/macos/install-agent.sh`). Implementation notes:
+   - Sync runs as a child `oura sync` with a 15 min kill timeout. That code is now
+     shared with the dashboard's Sync button in `sync_runner.rs`.
+   - The token comes from a file or the macOS Keychain (`--token-keychain`), and
+     `oura push` accepts either too.
+   - `build.rs` embeds an `Info.plist` with `NSBluetoothAlwaysUsageDescription`, so a
+     binary started by launchd can get its own Bluetooth grant.
+   - The wait between cycles runs on the wall clock, so it survives the Mac sleeping.
+   - The command long-poll is left for phase 5.
 5. **Command queue** for Sync and feature toggles, plus the `app.js` changes.
 6. (Later) live HR relay, blood/DNA uploads.
 
