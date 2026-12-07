@@ -16,7 +16,7 @@ from pathlib import Path
 
 import torch
 
-from _common import resolve_db, resolve_models_dir
+from _common import resolve_db, resolve_model, resolve_models_dir
 from activity_features import decoder_to_aad, unpack_real_step
 from epoch_time import build_epochs, is_dated, make_unix_s
 
@@ -24,8 +24,9 @@ warnings.filterwarnings("ignore", message=".*searchsorted.*")
 
 REPO = Path(__file__).resolve().parent.parent
 MODEL_NAME = "automatic_activity_detection_3_1_11.pt"
-MODEL = resolve_models_dir(REPO, MODEL_NAME) / MODEL_NAME
-STEP_MODEL = MODEL.parent / "steps_motion_decoder_2_0_0.pt"
+MODEL = resolve_model(REPO, "activity", MODEL_NAME)  # models.json may point the slot elsewhere
+STEP_MODEL_NAME = "steps_motion_decoder_2_0_0.pt"
+STEP_MODEL = resolve_model(REPO, "steps", STEP_MODEL_NAME)
 MODEL_VERSION = "3.1.11"
 
 BEHAVIOR = {
@@ -114,7 +115,7 @@ def model_would_reject(met, motion, temperature, heart_rate, step_rows):
     return met[0][0] > last_valid
 
 
-STEP_MODEL_MOBILE = MODEL.parent / "mobile" / "steps_motion_decoder_2_0_0.ptl"
+STEP_MODEL_MOBILE = resolve_models_dir(REPO, STEP_MODEL_NAME) / "mobile" / "steps_motion_decoder_2_0_0.ptl"
 
 
 def load_step_decoder():

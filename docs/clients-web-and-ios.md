@@ -216,6 +216,12 @@ has no `illness`) and the ring-clock warnings (`clock.warnings`). Still iOS-only
   (`hr_bins`, with a 15 min / 1 h switch); iOS `HeartRate.swift` still shows hourly bars.
 - **Live heart rate** panel: `POST /api/live-hr` streams beats from `oura live-hr`
   (one minute per session, stoppable) as newline-delimited JSON.
+- **Models panel** (`GET /api/models`, `POST|DELETE /api/models/file`,
+  `POST /api/models/assign`): lists each model slot and its file, and with
+  `--allow-model-upload` uploads, deletes and re-points slots (`models.json`, read by
+  `tools/_common.py::resolve_model`). Server-only by design: the iOS app bundles its
+  mobile `.ptl` models at build time (`build_run_torch.sh`) and has no models folder
+  to manage.
 - **"Signal estimate" staging notice**: when a night is staged by the Rust signal
   fallback (`staging_source === "signals"`, i.e. Python/torch or the `.pt` model is
   absent on this machine), the web day view shows a note saying so and how to enable

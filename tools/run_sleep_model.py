@@ -21,7 +21,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from _common import resolve_db, resolve_models_dir
+from _common import model_fingerprint, module_constant, resolve_db, resolve_model
 from epoch_time import build_epochs, is_dated, make_unix_s
 from nssa_inputs import TAG_BEDTIME, collect_nssa_inputs
 from ibi_correction import correct_ibis
@@ -108,12 +108,33 @@ _cache = None
 _cache_path = Path(DB).parent / "nssa_cache.json"
 
 
+def model_path():
+    # read, not imported: importing nssa_stager loads torch + the native ops, which a
+    # cache hit must not pay for
+    name = module_constant(Path(__file__).with_name("nssa_stager.py"), "MODEL_NAME")
+    return resolve_model(REPO, "sleep", name)
+
+
 def stager():
     global _stager
     if _stager is None:
-        from nssa_stager import MODEL_NAME, NssaStager
-        _stager = NssaStager(resolve_models_dir(REPO, MODEL_NAME) / MODEL_NAME)
+        from nssa_stager import NssaStager
+        _stager = NssaStager(model_path())
     return _stager
+
+
+_model_key = None
+
+
+def model_key():
+    """Which model (+ classifier) files staged a night — part of the cache key, so
+    swapping or re-uploading either one in the Models panel recomputes."""
+    global _model_key
+    if _model_key is None:
+        from nssa_classifier import CLASSIFIER_NAME
+        _model_key = [model_fingerprint(model_path()),
+                      model_fingerprint(resolve_model(REPO, "sleep-classifier", CLASSIFIER_NAME))]
+    return _model_key
 
 
 def cache():
@@ -138,7 +159,7 @@ def save_cache():
 def stage_bedtime(b_start, b_end, cu, demo):
     """NSSA epochs for one ring bedtime: (epoch start ms list, codes) or None."""
     inputs = collect_nssa_inputs(decoded_rows(), b_start, b_end, cu, ms, correct_ibis)
-    key = hashlib.sha256(json.dumps([CACHE_VERSION, demo, inputs], sort_keys=True).encode()).hexdigest()
+    key = hashlib.sha256(json.dumps([CACHE_VERSION, model_key(), demo, inputs], sort_keys=True).encode()).hexdigest()
     hit = cache()["nights"].get(key)
     if hit is not None:
         return (hit["t"], hit["s"]) if hit else None

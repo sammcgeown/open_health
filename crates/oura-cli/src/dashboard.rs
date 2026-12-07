@@ -317,12 +317,14 @@ type CacheToken = (
     Option<SystemTime>,
     Option<SystemTime>,
     i64,
+    Option<SystemTime>,
 );
 
 /// mtimes of every input the summary depends on plus the store decoder version — any
 /// change rebuilds it. Covers a sync (oura.db), a profile edit (profile.json), a
 /// feature toggle (feature_modes.json), a manual bedtime adjustment
-/// (bedtime_overrides.json), and historical decode migrations.
+/// (bedtime_overrides.json), historical decode migrations, and the models directory
+/// (an upload, delete or slot change renames a file into it, bumping its mtime).
 fn summary_token(db: &Path) -> CacheToken {
     (
         mtime(db),
@@ -330,6 +332,7 @@ fn summary_token(db: &Path) -> CacheToken {
         mtime(&feature_modes_path(db)),
         mtime(&bedtime_overrides_path(db)),
         oura_store::storage::DECODER_VERSION,
+        crate::models::models_dir(repo_root().as_deref()).and_then(|d| mtime(&d)),
     )
 }
 
@@ -391,6 +394,9 @@ struct AppState {
     /// a pushing agent. `None` for a normal local dashboard, so those routes don't
     /// exist and nothing about local behavior changes.
     ingest: Option<IngestConfig>,
+    /// `--allow-model-upload`: the Models panel may upload/delete/swap model files.
+    /// Listing them (`GET /api/models`) is always available.
+    model_uploads: bool,
 }
 
 /// Server-side ingest state: the bearer token to check and the one writable store the
@@ -412,6 +418,7 @@ pub async fn serve(
     key_file: Option<PathBuf>,
     allowed_hosts: Vec<String>,
     ingest_token: Option<String>,
+    model_uploads: bool,
     seed: Demographics,
 ) -> Result<()> {
     // seed profile.json from the CLI demographics on first run; afterwards the
@@ -454,6 +461,7 @@ pub async fn serve(
         key_file,
         allowed_hosts: Arc::new(hosts),
         ingest,
+        model_uploads,
     };
     let listener = TcpListener::bind((bind, port))
         .await
@@ -517,7 +525,16 @@ fn router(state: AppState) -> Router {
         .route("/api/ring-key", get(api_get_ring_key).post(api_post_ring_key))
         .route("/api/sync", post(api_sync))
         .route("/api/live-hr", post(api_live_hr))
-        .route("/api/feature", post(api_feature));
+        .route("/api/feature", post(api_feature))
+        .route("/api/models", get(api_models))
+        .route("/api/models/assign", post(api_models_assign))
+        // uploads stream to disk with their own size cap (models::MAX_UPLOAD_BYTES)
+        .route(
+            "/api/models/file",
+            post(api_models_upload)
+                .delete(api_models_delete)
+                .layer(DefaultBodyLimit::disable()),
+        );
     // Remote ingest routes exist only when a token is configured. They carry whole
     // event/reading chunks, so they get a generous body limit (the rest of the app
     // keeps axum's small default). `guard` authenticates them by bearer token.
@@ -587,6 +604,9 @@ async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response
             | ("POST", "/api/dna/fetch")
             | ("POST", "/api/blood/import-dir")
             | ("POST", "/api/blood/import")
+            | ("POST", "/api/models/file")
+            | ("DELETE", "/api/models/file")
+            | ("POST", "/api/models/assign")
     );
     if needs_csrf && !csrf_ok {
         return resp(StatusCode::FORBIDDEN, "text/plain", b"forbidden".to_vec());
@@ -1128,6 +1148,118 @@ async fn api_sync(State(st): State<AppState>) -> Response {
         Ok(Ok(msg)) => json_resp(&json!({ "ok": true, "message": msg })),
         Ok(Err(e)) => json_resp(&json!({ "ok": false, "message": e.to_string() })),
         Err(e) => json_resp(&json!({ "ok": false, "message": e.to_string() })),
+    }
+}
+
+// ── model management (Models panel) — see models.rs ───────────────────────────
+
+fn model_error(e: crate::models::ModelError) -> Response {
+    let crate::models::ModelError(status, message) = e;
+    resp(
+        status,
+        "application/json",
+        serde_json::to_vec(&json!({ "ok": false, "error": message })).unwrap_or_default(),
+    )
+}
+
+/// The models directory, or the reason uploads/edits aren't possible right now.
+fn models_dir_for_write(st: &AppState) -> Result<PathBuf, crate::models::ModelError> {
+    use crate::models::ModelError;
+    if !st.model_uploads {
+        return Err(ModelError(
+            StatusCode::FORBIDDEN,
+            "Model uploads are off. Start the dashboard with --allow-model-upload \
+             (or OURA_ALLOW_MODEL_UPLOAD=1) and make the models directory writable."
+                .into(),
+        ));
+    }
+    crate::models::models_dir(repo_root().as_deref()).ok_or_else(|| {
+        ModelError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no models directory: set OURA_MODELS_DIR".into(),
+        )
+    })
+}
+
+/// Slots (with their default and active files) and the files in the models dir, from
+/// `tools/model_slots.py`, plus whether this server accepts uploads.
+async fn api_models(State(st): State<AppState>) -> Response {
+    let listing = tokio::task::spawn_blocking(|| {
+        let root = repo_root()?;
+        let py = python_bin(&root);
+        run_py_json(&root, &py, "tools/model_slots.py", &[])
+    })
+    .await
+    .ok()
+    .flatten();
+    let mut v = listing.unwrap_or_else(|| {
+        json!({
+            "error": "couldn't list models (is Python available?)",
+            "models_dir": crate::models::models_dir(repo_root().as_deref()),
+            "slots": [],
+            "files": [],
+        })
+    });
+    v["uploads_enabled"] = json!(st.model_uploads);
+    v["max_upload_bytes"] = json!(crate::models::MAX_UPLOAD_BYTES);
+    json_resp(&v)
+}
+
+/// `POST /api/models/file?name=X[&replace=1]`, body = the raw file.
+async fn api_models_upload(
+    State(st): State<AppState>,
+    RawQuery(q): RawQuery,
+    req: Request,
+) -> Response {
+    let dir = match models_dir_for_write(&st) {
+        Ok(d) => d,
+        Err(e) => return model_error(e),
+    };
+    let q = q.unwrap_or_default();
+    let name = query_param(&q, "name").unwrap_or_default();
+    let replace = query_param(&q, "replace").is_some_and(|v| v == "1");
+    let body = req.into_body();
+    match crate::models::save_upload(&dir, &name, replace, body, crate::models::MAX_UPLOAD_BYTES)
+        .await
+    {
+        Ok((size, sha256)) => {
+            tracing::info!(%name, size, %sha256, "model uploaded");
+            json_resp(&json!({ "ok": true, "name": name, "size": size, "sha256": sha256 }))
+        }
+        Err(e) => model_error(e),
+    }
+}
+
+/// `DELETE /api/models/file?name=X`.
+async fn api_models_delete(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
+    let dir = match models_dir_for_write(&st) {
+        Ok(d) => d,
+        Err(e) => return model_error(e),
+    };
+    let name = query_param(&q.unwrap_or_default(), "name").unwrap_or_default();
+    match crate::models::delete(&dir, &name) {
+        Ok(()) => {
+            tracing::info!(%name, "model deleted");
+            json_resp(&json!({ "ok": true }))
+        }
+        Err(e) => model_error(e),
+    }
+}
+
+/// `POST /api/models/assign` `{"slot": "cva", "file": "mine.pt" | null}`.
+async fn api_models_assign(State(st): State<AppState>, body: String) -> Response {
+    let dir = match models_dir_for_write(&st) {
+        Ok(d) => d,
+        Err(e) => return model_error(e),
+    };
+    let req = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
+    let slot = req["slot"].as_str().unwrap_or("");
+    match crate::models::assign(&dir, slot, req["file"].as_str()) {
+        Ok(()) => {
+            tracing::info!(%slot, file = ?req["file"].as_str(), "model slot assigned");
+            json_resp(&json!({ "ok": true }))
+        }
+        Err(e) => model_error(e),
     }
 }
 

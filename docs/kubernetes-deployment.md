@@ -206,7 +206,9 @@ Key points:
   `startupProbe` if you warm the cache on boot.
 - **Models volume:** fill it once with
   `kubectl cp notes/models/ <pod>:/models` from a temporary pod, or an initContainer
-  that pulls a private OCI artifact (`oras pull`) using a registry Secret.
+  that pulls a private OCI artifact (`oras pull`) using a registry Secret. Or mount it
+  writable, set `OURA_ALLOW_MODEL_UPLOAD=1`, and upload through the dashboard's
+  Models panel (opt-in, because the dashboard has no login of its own).
 - **Backups:** the Mac re-pushes ring data, so only **server-only** state needs
   backing up: `profile.json`, `bedtime_overrides.json`, and marker rows. A CronJob
   that runs `sqlite3 oura.db ".backup …"` plus a tarball of the sidecars to object

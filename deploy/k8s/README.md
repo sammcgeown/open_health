@@ -96,6 +96,30 @@ need at least `sleepstaging_2_6_0.pt` + `sleepstaging_2_6_0_classifier.bin`,
 `cva_1_3_0.pt`, `automatic_activity_detection_3_1_12.pt`,
 `steps_motion_decoder_2_0_0.pt` and `illness_detection_0_5_1.pt`.
 
+**Or upload them in the browser.** The dashboard's Models panel (chip icon) lists each
+slot and its file. It can also upload, delete and swap files (yours or Oura's) when
+the server allows it. In your overlay, make the models mount writable and turn the
+flag on:
+
+```yaml
+patches:
+  - target: { kind: Deployment, name: open-health-dashboard }
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: { name: OURA_ALLOW_MODEL_UPLOAD, value: "1" }
+      - op: remove
+        path: /spec/template/spec/containers/0/volumeMounts/2/readOnly   # the models mount
+      - op: remove
+        path: /spec/template/spec/volumes/1/persistentVolumeClaim/readOnly
+```
+
+The dashboard has no login, so anyone who can reach it can then replace a model.
+TorchScript loaded by the runners is code, so only do this behind your own
+authentication (or on a LAN you trust). Uploads are streamed to disk (limit 1 GiB) and
+saved atomically. If a reverse proxy sits in front, raise its request-body limit
+(e.g. nginx `client_max_body_size 64m`); Cilium / Envoy Gateway don't cap it by default.
+
 ## 4. Push data from the Mac
 
 Use the same token as the Secret. Keep it in a `0600` file or the Keychain, never on

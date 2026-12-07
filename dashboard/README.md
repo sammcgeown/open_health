@@ -66,6 +66,18 @@ so. To stage with Oura's own validated model instead:
   reach your ring, e.g. `--name "Oura Ring 5" --key-file captures/android/oura-android-auth.key`.
 - **Battery**: read offline from the ring's stored `battery_level_changed` debug
   events; shown in the header and the Device panel.
+- **Models** (the chip icon): which model file each analysis loads (sleep staging +
+  its classifier, CVA, activity, step decoder, illness), whether it's present, and the
+  files in the models folder (`$OURA_MODELS_DIR`, else `notes/models/`). Read-only
+  unless the dashboard runs with `--allow-model-upload` (or
+  `OURA_ALLOW_MODEL_UPLOAD=1`). Then you can **upload** `.pt` / `.ptl` / `.bin` files
+  (Oura's, or your own), **delete** them, and **point a slot at a different file**.
+  The choice is saved in `models.json` in that folder, and the runners read it via
+  `tools/_common.py::resolve_model`. A replacement must keep the I/O contract of the
+  model it replaces, because the runner code doesn't change. For example, Oura's
+  `automatic_activity_detection_3_1_15.pt` loads, but finds no sessions with the
+  3.1.12 pipeline. The upload flag is off by default: the dashboard has no login,
+  and a model is code the runners execute.
 - **Your details** (the person icon): edit age / sex / height / weight / ring size.
   The ring can't measure these, so they live in an editable, gitignored
   `profile.json` next to `oura.db` and feed the cardiovascular-age model (the runners

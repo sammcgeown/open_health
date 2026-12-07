@@ -72,6 +72,9 @@ spec:
             - name: data
               mountPath: /app/dna/scores
               subPath: dna-scores
+            # read-only: the Models panel can only list. To upload/swap models from
+            # the dashboard, drop both readOnly flags and set OURA_ALLOW_MODEL_UPLOAD=1
+            # in an overlay (README §3).
             - name: models
               mountPath: /models
               readOnly: true

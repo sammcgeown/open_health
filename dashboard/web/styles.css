@@ -837,6 +837,36 @@ body.page-open { overflow: hidden; }
 .btn-primary:active { transform: scale(0.98); }
 .btn-primary:disabled { opacity: 0.55; pointer-events: none; }
 
+/* ── models dialog ─────────────────────────────────────── */
+.models-dialog { width: min(640px, calc(100vw - 32px)); }
+.models-dialog code { font-family: var(--mono); font-size: 11.5px; overflow-wrap: anywhere; }
+.mdl-notice {
+  font-size: 12.5px; line-height: 1.45; margin: 0 0 14px; padding: 9px 12px;
+  border: 1px solid color-mix(in oklab, var(--warn) 40%, transparent); border-radius: var(--radius-sm);
+  background: color-mix(in oklab, var(--warn) 9%, transparent);
+}
+.mdl-h { font-size: 10.5px; color: var(--faint); letter-spacing: 0.08em; text-transform: uppercase; font-weight: 580; margin: 18px 0 6px; }
+.mdl-list { list-style: none; margin: 0; padding: 0; max-height: 34vh; overflow: auto; }
+.mdl-slot, .mdl-row { display: flex; align-items: center; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); }
+.mdl-slot:first-child, .mdl-row:first-child { border-top: 0; }
+.mdl-name { flex: 1 1 auto; min-width: 0; font-size: 14px; }
+.mdl-name span:last-child { display: block; font-size: 12px; color: var(--muted); }
+.mdl-slot select {
+  flex: 0 1 260px; min-width: 0; font-family: var(--mono); font-size: 12px; color: var(--text);
+  background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 6px 8px;
+}
+.mdl-file { font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.mdl-row .mdl-file { flex: 1 1 auto; }
+.mdl-meta { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.mdl-del { padding: 4px 8px; font-size: 13px; }
+.mdl-empty { font-size: 13px; color: var(--muted); padding: 8px 0; }
+.mdl-tag {
+  display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; vertical-align: 1px;
+  font-size: 10.5px; font-weight: 580; letter-spacing: 0.02em; color: var(--muted); border: 1px solid var(--line);
+}
+.mdl-tag.ok { color: var(--good); }
+.mdl-tag.warn { color: var(--warn); border-color: color-mix(in oklab, var(--warn) 45%, transparent); }
+
 /* ── toast ──────────────────────────────────────────────── */
 .toast {
   position: fixed; left: 50%; bottom: 22px; transform: translate(-50%, 14px);

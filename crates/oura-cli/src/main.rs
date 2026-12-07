@@ -21,6 +21,7 @@ mod blood;
 mod dashboard;
 mod dna;
 mod ingest;
+mod models;
 mod push;
 #[cfg(feature = "ble")]
 mod game;
@@ -316,6 +317,17 @@ enum Command {
         /// `$OURA_INGEST_TOKEN_FILE`.
         #[arg(long, value_name = "FILE", env = "OURA_INGEST_TOKEN_FILE")]
         ingest_token_file: Option<PathBuf>,
+        /// Let the Models panel upload, delete and swap model files in the models
+        /// directory (`$OURA_MODELS_DIR`, else notes/models). Off by default: a model
+        /// is code the runners execute and the dashboard has no login, so enable it
+        /// only where everyone who can reach the dashboard is trusted. Also settable
+        /// via `$OURA_ALLOW_MODEL_UPLOAD=1`.
+        #[arg(
+            long,
+            env = "OURA_ALLOW_MODEL_UPLOAD",
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        allow_model_upload: bool,
     },
     /// Push new local rows to a remote dashboard server's ingest API. Reads the local
     /// DB read-only and sends everything past the server's watermark (idempotent). No
@@ -628,6 +640,7 @@ async fn main() -> Result<()> {
             dna_files,
             blood_files,
             ingest_token_file,
+            allow_model_upload,
         } => {
             let seed = dashboard::Demographics {
                 sex: sex.chars().next().unwrap_or('M').to_ascii_uppercase(),
@@ -655,6 +668,7 @@ async fn main() -> Result<()> {
                 cli.key_file.clone(),
                 allowed_host.clone(),
                 ingest_token,
+                *allow_model_upload,
                 seed,
             )
             .await

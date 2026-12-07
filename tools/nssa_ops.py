@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from _common import resolve_models_dir
+from _common import resolve_model
 from nssa_classifier import CLASSIFIER_NAME, Forest
 
 REPO = Path(__file__).resolve().parent.parent
@@ -278,7 +278,7 @@ _forest = None
 def forest():
     global _forest
     if _forest is None:
-        path = resolve_models_dir(REPO, CLASSIFIER_NAME) / CLASSIFIER_NAME
+        path = resolve_model(REPO, "sleep-classifier", CLASSIFIER_NAME)
         if not path.is_file():
             raise RuntimeError(f"missing {path}: run tools/extract_nssa_classifier.py on Oura's libalgos.so")
         _forest = Forest(path)

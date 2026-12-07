@@ -2233,7 +2233,147 @@ async function load() {
   });
 }
 
+// ── models panel: which model file each runner loads; upload / swap / delete ──
+// GET /api/models lists the slots (default + active file) and the files in the models
+// folder. Changes need `oura dashboard --allow-model-upload`; without it the panel is
+// read-only. The summary is rebuilt when the dialog closes after a change.
+let MODELS_CHANGED = false;
+const fmtBytes = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+// the classifier slot reads the NSSA forest (.bin); every other slot is TorchScript
+const modelFits = (slot, name) => (slot.id === "sleep-classifier" ? /\.bin$/.test(name) : /\.(pt|ptl)$/.test(name));
+
+async function openModels() {
+  let dlg = $("models-dialog");
+  if (!dlg) {
+    dlg = el("dialog", "dialog models-dialog");
+    dlg.id = "models-dialog";
+    dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
+    dlg.addEventListener("close", () => {
+      if (MODELS_CHANGED) { MODELS_CHANGED = false; load(); } // re-run the models
+    });
+    document.body.append(dlg);
+  }
+  dlg.innerHTML = `<form method="dialog"><h3>Models</h3><p class="dialog-sub">Loading…</p></form>`;
+  if (!dlg.open) dlg.showModal();
+  await renderModels(dlg);
+}
+
+async function renderModels(dlg) {
+  let m;
+  try {
+    m = await (await getDash("/api/models")).json();
+  } catch {
+    toast("Couldn't reach the local server.", "error");
+    return;
+  }
+  const can = m.uploads_enabled && m.writable;
+  const notice = m.error ? esc(m.error)
+    : !m.uploads_enabled ? "Read-only. To upload or swap models, start the dashboard with <code>--allow-model-upload</code> (or set <code>OURA_ALLOW_MODEL_UPLOAD=1</code>) and make this folder writable."
+    : !m.writable ? "The dashboard can't write to this folder, so uploads will fail. Make it writable (e.g. drop <code>readOnly</code> / <code>:ro</code> on the mount)."
+    : "";
+  const slots = (m.slots || []).map((s) => {
+    const names = (m.files || []).filter((f) => modelFits(s, f.name) && f.name !== s.default).map((f) => f.name);
+    if (s.override && !names.includes(s.override)) names.unshift(s.override);
+    const pick = can
+      ? `<select data-slot="${esc(s.id)}" aria-label="Model file for ${esc(s.label)}">
+           <option value="">Default · ${esc(s.default)}</option>
+           ${names.map((n) => `<option value="${esc(n)}"${n === s.override ? " selected" : ""}>${esc(n)}</option>`).join("")}
+         </select>`
+      : `<span class="mdl-file">${esc(s.active)}</span>`;
+    const state = !s.present ? `<span class="mdl-tag warn">missing</span>`
+      : s.override ? `<span class="mdl-tag">custom</span>` : `<span class="mdl-tag ok">ready</span>`;
+    return `<li class="mdl-slot">
+        <div class="mdl-name"><b>${esc(s.label)}</b> ${state}<span>${esc(s.purpose)}</span></div>
+        ${pick}
+      </li>`;
+  }).join("");
+  const labelOf = Object.fromEntries((m.slots || []).map((s) => [s.id, s.label]));
+  const files = (m.files || []).map((f) => `<li class="mdl-row">
+      <span class="mdl-file" title="${esc(f.name)}">${esc(f.name)}</span>
+      <span class="mdl-meta">${fmtBytes(f.size)}${f.used_by.length ? ` · ${esc(f.used_by.map((id) => labelOf[id] || id).join(", "))}` : ""}</span>
+      ${can ? `<button type="button" class="btn-text mdl-del" data-name="${esc(f.name)}" data-used="${f.used_by.length}">Delete</button>` : ""}
+    </li>`).join("");
+  dlg.innerHTML = `
+    <form method="dialog">
+      <h3>Models</h3>
+      <p class="dialog-sub">The model file each analysis loads, from <code>${esc(m.models_dir || "?")}</code>. A file you pick for a slot must take the same inputs and give the same outputs as the Oura model it replaces: the code that runs it doesn't change.</p>
+      ${notice ? `<p class="mdl-notice">${notice}</p>` : ""}
+      <ul class="mdl-list">${slots}</ul>
+      <h4 class="mdl-h">Files in the folder</h4>
+      <ul class="mdl-list">${files || `<li class="mdl-empty">No model files yet.</li>`}</ul>
+      <div class="dialog-actions">
+        ${can ? `<button type="button" id="models-upload" class="btn-text">Upload…</button>` : ""}
+        <button type="submit" class="btn-primary">Done</button>
+      </div>
+      <input id="models-file" type="file" accept=".pt,.ptl,.bin" multiple hidden />
+    </form>`;
+  dlg.querySelectorAll("select[data-slot]").forEach((sel) => sel.addEventListener("change", async () => {
+    sel.disabled = true;
+    const r = await postDash("/api/models/assign", { slot: sel.dataset.slot, file: sel.value || null }).catch(() => null);
+    const j = r ? await r.json().catch(() => ({})) : {};
+    if (!r || !r.ok || !j.ok) toast(j.error || "Couldn't change the model.", "error");
+    else MODELS_CHANGED = true;
+    renderModels(dlg);
+  }));
+  dlg.querySelectorAll(".mdl-del").forEach((b) => b.addEventListener("click", async () => {
+    const used = +b.dataset.used ? " Anything using it goes back to its default file." : "";
+    if (!confirm(`Delete ${b.dataset.name}?${used}`)) return;
+    const r = await fetch(`/api/models/file?${new URLSearchParams({ name: b.dataset.name })}`, {
+      method: "DELETE", headers: { ...DASH_HEADERS },
+    }).catch(() => null);
+    const j = r ? await r.json().catch(() => ({})) : {};
+    if (!r || !r.ok || !j.ok) toast(j.error || "Couldn't delete the model.", "error");
+    else MODELS_CHANGED = true;
+    renderModels(dlg);
+  }));
+  const up = dlg.querySelector("#models-upload");
+  if (up) {
+    const input = dlg.querySelector("#models-file");
+    up.addEventListener("click", () => input.click());
+    input.addEventListener("change", async () => {
+      const picked = [...input.files];
+      if (!picked.length) return;
+      up.disabled = true;
+      up.textContent = "Uploading…";
+      let ok = 0;
+      for (const file of picked) if (await uploadModel(file)) ok++;
+      if (ok) {
+        MODELS_CHANGED = true;
+        toast(`Uploaded ${ok} model file${ok > 1 ? "s" : ""}.`, "ok");
+      }
+      renderModels(dlg);
+    });
+  }
+}
+
+// Stream one file to POST /api/models/file. An existing name asks before replacing.
+async function uploadModel(file, replace = false) {
+  const q = new URLSearchParams({ name: file.name });
+  if (replace) q.set("replace", "1");
+  let r;
+  try {
+    r = await fetch(`/api/models/file?${q}`, {
+      method: "POST",
+      headers: { ...DASH_HEADERS, "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+  } catch {
+    toast(`Couldn't upload ${file.name}.`, "error");
+    return false;
+  }
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 409 && !replace) {
+    return confirm(`${file.name} is already in the models folder. Replace it?`) ? uploadModel(file, true) : false;
+  }
+  if (!r.ok || !j.ok) {
+    toast(`${file.name}: ${j.error || `upload failed (HTTP ${r.status})`}`, "error");
+    return false;
+  }
+  return true;
+}
+
 $("sync-btn").addEventListener("click", doSync);
+$("models-btn").addEventListener("click", openModels);
 $("live-btn").addEventListener("click", toggleLive);
 $("profile-btn").addEventListener("click", openProfile);
 $("profile-form").addEventListener("submit", saveProfile);
