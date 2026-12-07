@@ -1,0 +1,97 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: open-health-dashboard
+  labels:
+    app.kubernetes.io/name: open-health-dashboard
+spec:
+  # SQLite is single-writer and the data PVC is RWO: never run two pods, and stop the
+  # old one before starting the new (a RollingUpdate would deadlock on the volume).
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: open-health-dashboard
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: open-health-dashboard
+    spec:
+      serviceAccountName: open-health
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: dashboard
+          image: open-health-dashboard
+          # CMD is `dashboard --bind 0.0.0.0 --port 8090 --tz-offset 0` (Dockerfile)
+          env:
+            # The public name(s) browsers use, comma-separated. Overlays MUST set this:
+            # the DNS-rebind guard answers 403 to any other Host header.
+            - name: OURA_ALLOWED_HOSTS
+              value: health.example.com
+            # Turns on /api/ingest/* (bearer-token auth) so `oura push` can deliver
+            # ring data from the Mac. The Secret comes from the overlay.
+            - name: OURA_INGEST_TOKEN_FILE
+              value: /var/run/secrets/open-health/ingest/token
+          ports:
+            - name: http
+              containerPort: 8090
+          # /healthz is cheap (no DB, no models). Never probe /api/summary: the first
+          # one runs four torch models.
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 30
+            failureThreshold: 4
+          resources:
+            # the first /api/summary runs the sleep, CVA, activity and illness
+            # runners in parallel
+            requests: { cpu: 500m, memory: 1Gi }
+            limits: { memory: 3Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/open-health
+            # PGS score files the /dna page fetches from EBI; dna_dir() is fixed to
+            # <repo>/dna, so give that subdirectory a writable home on the PVC
+            - name: data
+              mountPath: /app/dna/scores
+              subPath: dna-scores
+            - name: models
+              mountPath: /models
+              readOnly: true
+            - name: ingest-token
+              mountPath: /var/run/secrets/open-health/ingest
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: open-health-data
+        - name: models
+          persistentVolumeClaim:
+            claimName: open-health-models
+            readOnly: true
+        - name: ingest-token
+          secret:
+            secretName: open-health-ingest
+            defaultMode: 0400
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi

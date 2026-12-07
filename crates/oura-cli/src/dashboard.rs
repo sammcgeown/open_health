@@ -439,7 +439,14 @@ pub async fn serve(
     // Loopback Host values are always accepted, so the local UI keeps working
     // exactly as before; `--allowed-host` only *adds* names for a proxy/ingress.
     let mut hosts = vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")];
-    hosts.extend(allowed_hosts);
+    // Drop blanks (e.g. an empty $OURA_ALLOWED_HOSTS): "" would match a request that
+    // sends no Host header at all and slip past the guard.
+    hosts.extend(
+        allowed_hosts
+            .into_iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty()),
+    );
     let state = AppState {
         db,
         tz,

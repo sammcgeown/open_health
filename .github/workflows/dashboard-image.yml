@@ -1,0 +1,64 @@
+name: Dashboard image
+# Builds the k8s dashboard server image (Dockerfile; docs/kubernetes-deployment.md).
+# PRs: build only. main / v* tags / manual: build and push to GHCR as
+# ghcr.io/<owner>/open-health-dashboard:{sha-<short>,latest|<tag>}.
+# The image holds no health data and no models (.dockerignore is an allowlist).
+on:
+  pull_request:
+    paths: &paths
+      - Dockerfile
+      - .dockerignore
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**
+      - vendor/**
+      - dashboard/web/**
+      - tools/**
+      - .github/workflows/dashboard-image.yml
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths: *paths
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Target platforms (arm64 is emulated and slow)"
+        default: linux/amd64
+concurrency:
+  group: dashboard-image-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  packages: write
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+        if: contains(inputs.platforms, 'arm64')
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/open-health-dashboard
+          tags: |
+            type=sha,prefix=sha-
+            type=ref,event=tag
+            type=raw,value=latest,enable={{is_default_branch}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ inputs.platforms || 'linux/amd64' }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

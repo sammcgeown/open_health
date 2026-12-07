@@ -1,0 +1,39 @@
+# Server state: oura.db (+ WAL), profile.json, bedtime_overrides.json,
+# feature_modes.json, nssa_cache.json, blood/ and dna/. MUST be block-backed
+# (Longhorn, Ceph RBD, EBS, local-path …), NOT NFS: SQLite WAL needs real locking
+# and shared memory. Uses the cluster's default StorageClass unless an overlay sets
+# storageClassName.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: open-health-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+# Oura's decrypted TorchScript models (*.pt / *.bin), filled once with
+# deploy/k8s/load-models.sh and mounted read-only at /models. Kept out of the image:
+# they are proprietary, and an image is easy to leak.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: open-health-models
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+# Nightly backups of the server-only state (see backup-cronjob.yaml). Not live
+# SQLite, so any StorageClass (NFS included) is fine here.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: open-health-backup
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi

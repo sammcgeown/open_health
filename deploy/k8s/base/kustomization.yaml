@@ -1,0 +1,22 @@
+# open_health dashboard — site-neutral base. Exposure (Gateway/Ingress/Tailscale),
+# hostname, image registry and the ingest token come from an overlay; see
+# deploy/k8s/overlays/example and deploy/k8s/README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: open-health
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: open-health
+    includeSelectors: false
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - pvc.yaml
+  - deployment.yaml
+  - service.yaml
+  - networkpolicy.yaml
+  - backup-cronjob.yaml
+images:
+  - name: open-health-dashboard
+    newName: ghcr.io/OWNER/open-health-dashboard
+    newTag: latest

@@ -272,8 +272,9 @@ enum Command {
         bind: IpAddr,
         /// Extra `Host` header value to accept besides loopback (repeatable). Needed
         /// when the dashboard is reached through a proxy/ingress by name, e.g.
-        /// `--allowed-host health.example`. Loopback is always allowed.
-        #[arg(long = "allowed-host", value_name = "HOST")]
+        /// `--allowed-host health.example`. Loopback is always allowed. Also settable
+        /// as a comma-separated list via `$OURA_ALLOWED_HOSTS` (e.g. from a pod spec).
+        #[arg(long = "allowed-host", value_name = "HOST", env = "OURA_ALLOWED_HOSTS", value_delimiter = ',')]
         allowed_host: Vec<String>,
         /// Timezone offset (hours from UTC) for displayed times.
         #[arg(long, default_value_t = local_tz_offset_hours(), value_parser = parse_tz_offset, allow_hyphen_values = true)]
@@ -1728,6 +1729,17 @@ mod tests {
             assert_eq!(tz_offset, hours);
         }
         assert!(Cli::try_parse_from(["oura", "dashboard", "--tz-offset", "NaN"]).is_err());
+    }
+
+    #[test]
+    fn allowed_hosts_accept_repeats_and_comma_lists() {
+        // the comma form is what $OURA_ALLOWED_HOSTS uses in the pod spec
+        let cli = Cli::try_parse_from([
+            "oura", "dashboard", "--allowed-host", "a.example,b.example", "--allowed-host", "c.example",
+        ])
+        .unwrap();
+        let Command::Dashboard { allowed_host, .. } = cli.command else { panic!("wrong command") };
+        assert_eq!(allowed_host, ["a.example", "b.example", "c.example"]);
     }
 
     #[test]

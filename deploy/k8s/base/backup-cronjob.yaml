@@ -1,0 +1,106 @@
+# Nightly backup of the server's state to the open-health-backup PVC.
+#
+# Ring data (events/readings) is re-pushable from the Mac, but research markers,
+# profile.json and bedtime_overrides.json exist ONLY on the server, so this copies:
+#   - oura.db via SQLite's online backup API (a consistent snapshot while the
+#     dashboard keeps writing; a plain `cp` of a WAL database is not safe), and
+#   - the JSON sidecars,
+# into a dated tar.gz, keeping the newest $KEEP. Ship the backup PVC off-cluster
+# with your storage's own tooling (Longhorn backup target, Velero, restic …).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: open-health-backup
+spec:
+  schedule: "17 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: open-health-backup
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: open-health
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          # The data PVC is RWO: it can only be mounted on the node that already runs
+          # the dashboard, so schedule there.
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: open-health-dashboard
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup
+              # same image: it has python + sqlite3, nothing extra to pull
+              image: open-health-dashboard
+              command: [python, -c]
+              env:
+                - name: KEEP
+                  value: "14"
+              args:
+                - |
+                  import os, sqlite3, tarfile, time, pathlib, shutil
+                  src, dst = pathlib.Path("/var/lib/open-health"), pathlib.Path("/backup")
+                  stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                  work = pathlib.Path("/tmp") / stamp
+                  work.mkdir()
+                  db = src / "oura.db"
+                  if db.exists():
+                      with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as s, \
+                           sqlite3.connect(work / "oura.db") as d:
+                          s.backup(d)
+                  for name in ("profile.json", "bedtime_overrides.json", "feature_modes.json"):
+                      if (src / name).exists():
+                          shutil.copy2(src / name, work / name)
+                  out = dst / f"open-health-{stamp}.tar.gz"
+                  with tarfile.open(out.with_suffix(".part"), "w:gz") as t:
+                      t.add(work, arcname=stamp)
+                  out.with_suffix(".part").rename(out)
+                  old = sorted(dst.glob("open-health-*.tar.gz"))[:-int(os.environ["KEEP"])]
+                  for p in old:
+                      p.unlink()
+                  print(f"wrote {out.name} ({out.stat().st_size} bytes); pruned {len(old)}")
+              resources:
+                requests: { cpu: 50m, memory: 128Mi }
+                limits: { memory: 512Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              volumeMounts:
+                # Not readOnly: even a mode=ro reader of a live WAL database needs
+                # write access to oura.db-shm. The script only reads.
+                - name: data
+                  mountPath: /var/lib/open-health
+                - name: backup
+                  mountPath: /backup
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: open-health-data
+            - name: backup
+              persistentVolumeClaim:
+                claimName: open-health-backup
+            - name: tmp
+              emptyDir:
+                sizeLimit: 2Gi

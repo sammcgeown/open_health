@@ -21,11 +21,13 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from epoch_time import build_epochs, is_dated, make_unix_s
 from respiratory_rate import respiratory_rate
+from _common import resolve_models_dir
 
 REPO = Path(__file__).resolve().parent.parent
-MODEL = str((REPO / "notes/models/illness_detection_0_5_1.pt"))
-if not Path(MODEL).exists():
-    MODEL = str(REPO.parent / "open_oura/notes/models/illness_detection_0_5_1.pt")
+MODEL_NAME = "illness_detection_0_5_1.pt"
+# honours $OURA_MODELS_DIR (e.g. /models in the dashboard container), then
+# notes/models/, then the sibling ../open_oura/notes/models/
+MODEL = str(resolve_models_dir(REPO, MODEL_NAME) / MODEL_NAME)
 
 N_DAYS = 30
 IBI_TAGS = {0x44, 0x60, 0x71}

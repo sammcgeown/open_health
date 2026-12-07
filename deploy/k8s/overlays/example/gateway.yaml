@@ -1,0 +1,54 @@
+# HTTPS for the dashboard (browser) and /api/ingest/* (`oura push` from the Mac) on
+# one hostname. cert-manager's gateway-shim issues the certificate from the
+# annotation.
+#
+# ⚠ The dashboard has NO user authentication of its own. Keep this listener on a
+# private address (LAN-only LB pool, Tailscale) or put SSO (oauth2-proxy, Authelia,
+# Authentik …) in front of every path EXCEPT /api/ingest/, which the Mac agent
+# reaches with its bearer token.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: open-health
+  namespace: open-health
+  annotations:
+    cert-manager.io/cluster-issuer: my-cluster-issuer
+spec:
+  gatewayClassName: my-gateway-class
+  # e.g. Cilium: pin a private LB-IPAM pool so the address is LAN-only
+  # infrastructure:
+  #   labels:
+  #     lb.cilium.io/pool: lan
+  listeners:
+    - name: https
+      hostname: health.example.com
+      port: 443
+      protocol: HTTPS
+      allowedRoutes:
+        namespaces:
+          from: Same
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: open-health-tls
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: open-health
+  namespace: open-health
+spec:
+  parentRefs:
+    - name: open-health
+      sectionName: https
+  hostnames: [health.example.com]
+  rules:
+    - matches:
+        - path: { type: PathPrefix, value: / }
+      backendRefs:
+        - name: open-health
+          port: 8090
+      # the first /api/summary after an ingest can take a while (four torch models)
+      timeouts:
+        request: 300s

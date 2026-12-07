@@ -1,0 +1,38 @@
+# Example overlay: Gateway API + cert-manager on a LAN-only load balancer. Copy it
+# (ideally into your GitOps repo, pointing `resources` at this repo's base, e.g.
+#   - https://github.com/OWNER/open_health//deploy/k8s/base?ref=<commit>
+# ) and replace every health.example.com / OWNER / my-* placeholder.
+#
+#   echo -n "$(openssl rand -hex 32)" > ingest.token   # gitignored; same token on the Mac
+#   kubectl apply -k deploy/k8s/overlays/example
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - gateway.yaml
+images:
+  - name: open-health-dashboard
+    newName: ghcr.io/OWNER/open-health-dashboard
+    newTag: latest # pin a digest or a sha-<commit> tag in real use
+# The ingest bearer token. Prefer a secret manager (Vault Secrets Operator, External
+# Secrets, Sealed Secrets) that writes a Secret named open-health-ingest with key
+# `token`; this generator is the zero-dependency fallback.
+secretGenerator:
+  - name: open-health-ingest
+    namespace: open-health
+    files:
+      - token=ingest.token
+    options:
+      disableNameSuffixHash: true
+patches:
+  - target: { kind: Deployment, name: open-health-dashboard }
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/env/0/value
+        value: health.example.com
+  # Longhorn/Ceph/EBS … for the live SQLite volume (block storage, never NFS)
+  - target: { kind: PersistentVolumeClaim, name: open-health-data }
+    patch: |-
+      - op: add
+        path: /spec/storageClassName
+        value: my-block-storage

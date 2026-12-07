@@ -1,0 +1,42 @@
+# Default-deny for the namespace, then only what the dashboard needs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: open-health-dashboard
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: open-health-dashboard
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # The HTTP port only. No `from`: the source is whatever your ingress/gateway/
+    # Tailscale proxy is, and that differs per cluster. Tighten in an overlay if your
+    # CNI can name it (e.g. Cilium `fromEntities: [ingress]`). The app still enforces
+    # Host + CSRF checks and the ingest bearer token.
+    - ports:
+        - port: 8090
+          protocol: TCP
+  egress:
+    # DNS
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # HTTPS to the public internet only (the /dna page fetches public PGS score files
+    # from ftp.ebi.ac.uk). No egress to the cluster or the LAN.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16]
+      ports:
+        - port: 443
+          protocol: TCP

@@ -1,0 +1,33 @@
+# Allowlist: the build context is ONLY what the dashboard image needs. Everything
+# else is excluded by default so health data (oura.db, data/, *.key, profile.json,
+# blood/DNA files) and Oura's proprietary models (notes/models, *.pt) can never be
+# sent to a builder or baked into a layer by accident. See Dockerfile.
+*
+
+!Cargo.toml
+!Cargo.lock
+!crates/
+!vendor/
+!dashboard/web/
+!tools/
+!dna/catalog.json
+!apps/ios/OuraApp/NssaOps.c
+!apps/ios/OuraApp/NssaOps.h
+
+# Defence in depth: never these, even inside the allowed directories.
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.key
+**/*.pt
+**/*.ptl
+**/*.pth
+**/*.bin
+**/profile.json
+**/feature_modes.json
+**/bedtime_overrides.json
+**/nssa_cache.json
+**/__pycache__
+**/target
+tools/frida
+tools/test_*
