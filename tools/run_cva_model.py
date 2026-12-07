@@ -4,17 +4,25 @@
 Decodes the `cva_raw_ppg_data` events (BLE tag 0x81) the ring emits when the
 `cva_ppg` (CAP_CVA_PPG_SAMPLER, id 13) feature is enabled, reconstructs the PPG
 waveform, segments it the way the app does (groups of 1500 samples), and runs
-Oura's decrypted `cva_2_1_0.pt` model.
+Oura's decrypted `cva_1_3_0.pt` model.
+
+Model choice (Oura app 7.32.0): the app ships `cva_2_1_5.pt` and `cva_1_3_0.pt`.
+`cva_2_1_5` is NOT usable offline — it consumes PPG *embeddings* from a separate
+"PPG foundation" model that is not in the APK (its validator rejects raw PPG with
+error 112). `cva_1_3_0` takes raw PPG directly and is the one wired here.
 
 Decode: each 0x81 body is a stateful delta stream. Byte 0x80 marks the next
 three bytes as a signed 24-bit absolute ADC sample; every other byte is a signed
-int8 delta from the previous sample. A measurement = a run of events <2 s apart
-(~1503 samples ≈ 10 s @ ~140 Hz on Ring 5). The model wants segments of exactly
-1500 samples.
+int8 delta from the previous sample. A measurement = a run of events <2 s apart.
+The ring's PPG is ~50 Hz, so a 1500-sample segment is ≈30 s; the model wants
+segments of exactly 1500 samples and sampling_rates == 50.
 
-Model I/O (from CardiovascularAgeV2Model in the decompiled app):
-  forward(ppg_segments [n,1500] f32, demographics [1,5] f32)
-    demographics = [sex(-1 F / +1 M / 0 other), height_m, age_years, ring_size, weight_kg]
+Model I/O (cva_1_3_0, validator reverse-engineered — codes 110/111 bad PPG,
+112 shape mismatch, 113 sampling_rate != 50, 120-124 demographics out of range):
+  forward(ppg_segments [n,1500] f32, sampling_rates [n] f32 (==50),
+          timestamps [n] f32, demographics [1,4] f32)
+    demographics = [sex(-1 F / +1 M / 0 other), height_m, age_years(15-120),
+                    ring_size(4-15)]   # NOTE: 4 columns, no weight
   -> (daily_cva, quality, raw_quality, daily_pwv, ppg_segment_metrics[n,11])
 
 NOTE: daily_cva tracks the input age (it is a *vascular* age anchored to your
@@ -22,7 +30,8 @@ chronological age and adjusted by PPG morphology), so pass real demographics for
 meaningful number. daily_pwv (m/s) is PPG-only.
 
 Usage: python tools/run_cva_model.py [DB] [--sex M|F|O] [--age Y] [--height M]
-                                      [--weight KG] [--ring N] [--since-cursor DS]
+                                      [--ring N] [--since-cursor DS]
+(--weight is accepted but unused: cva_1_3_0's demographics has no weight column.)
 """
 import argparse
 import sqlite3
@@ -35,7 +44,7 @@ import torch
 from _common import resolve_db, resolve_model
 
 REPO = Path(__file__).resolve().parent.parent
-MODEL_NAME = "cva_2_1_0.pt"
+MODEL_NAME = "cva_1_3_0.pt"
 MODEL = resolve_model(REPO, "cva", MODEL_NAME)  # models.json may point the slot elsewhere
 SEG_LEN = 1500          # samples per segment (hard model constant)
 GAP_DS = 20             # >2 s (deciseconds) splits two PPG measurements
@@ -57,7 +66,10 @@ def decode_cva_ppg_bodies(bodies):
                 samples.append(acc)
                 i += 4
             else:
-                acc += np.int8(b).item()
+                # signed int8 delta (two's complement); plain Python so it is
+                # independent of numpy's out-of-range int8 cast behaviour (numpy
+                # 2.x raises OverflowError where 1.x silently wrapped)
+                acc += b - 256 if b >= 128 else b
                 samples.append(acc)
                 i += 1
     return np.asarray(samples, dtype=np.float32)
@@ -126,13 +138,22 @@ def main():
     segs, n_runs = build_segments(db, args.since_cursor)
     if not segs:
         sys.exit(f"no full {SEG_LEN}-sample PPG segment available ({n_runs} measurement runs, all too short)")
-    ppg = torch.tensor(np.stack(segs), dtype=torch.float32)
+    ppg = torch.tensor(np.stack(segs), dtype=torch.float32)  # [n, 1500]
     sex = {"F": -1.0, "M": 1.0, "O": 0.0}[args.sex]
-    demo = torch.tensor([[sex, args.height, args.age, args.ring, args.weight]], dtype=torch.float32)
+    # cva_1_3_0 takes 4 inputs and a 4-column demographics [sex, height_m, age,
+    # ring_size] (NO weight — that was the 5-column cva_2_1_0 contract). Its
+    # validator requires sampling_rates == 50 and one timestamp per segment; the
+    # ring's raw PPG is already ~50 Hz (≈30 s per 1500-sample segment), so no
+    # resampling is needed — we just label the nominal rate. The output is a single
+    # aggregate vascular age regardless of the timestamp values.
+    n = ppg.shape[0]
+    sampling_rates = torch.full((n,), 50.0, dtype=torch.float32)
+    timestamps = torch.arange(n, dtype=torch.float32)
+    demo = torch.tensor([[sex, args.height, args.age, args.ring]], dtype=torch.float32)
 
     m = torch.jit.load(str(MODEL), map_location="cpu").eval()
     with torch.no_grad():
-        cva, quality, raw_quality, pwv, seg_metrics = m(ppg, demo)
+        cva, quality, raw_quality, pwv, seg_metrics = m(ppg, sampling_rates, timestamps, demo)
 
     if args.json:
         import json
@@ -145,7 +166,7 @@ def main():
         return
 
     print(f"CVA (cardiovascular age) — {ppg.shape[0]} PPG segments from {n_runs} measurements")
-    print(f"  demographics: sex={args.sex} age={args.age:.0f} height={args.height} weight={args.weight} ring={args.ring}")
+    print(f"  demographics: sex={args.sex} age={args.age:.0f} height={args.height} ring={args.ring}")
     print(f"  vascular age : {cva.item():.1f} years   (anchored to input age; here {cva.item()-args.age:+.1f}y vs chronological)")
     print(f"  pulse-wave velocity: {pwv.item():.2f} m/s   (lower = less arterial stiffness)")
     print(f"  quality: {quality.item():.0f}  raw_quality: {raw_quality.item():.2f}")

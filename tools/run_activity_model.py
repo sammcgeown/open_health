@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Oura automatic_activity_detection 3.1.11 with Android-parity inputs.
+"""Run Oura automatic_activity_detection 3.1.12 with Android-parity inputs.
 
 The official Android app evaluates one local calendar day at a time and feeds
 the 12-column step-motion series produced by steps_motion_decoder. Those details
@@ -23,11 +23,11 @@ from epoch_time import build_epochs, is_dated, make_unix_s
 warnings.filterwarnings("ignore", message=".*searchsorted.*")
 
 REPO = Path(__file__).resolve().parent.parent
-MODEL_NAME = "automatic_activity_detection_3_1_11.pt"
+MODEL_NAME = "automatic_activity_detection_3_1_12.pt"
 MODEL = resolve_model(REPO, "activity", MODEL_NAME)  # models.json may point the slot elsewhere
 STEP_MODEL_NAME = "steps_motion_decoder_2_0_0.pt"
 STEP_MODEL = resolve_model(REPO, "steps", STEP_MODEL_NAME)
-MODEL_VERSION = "3.1.11"
+MODEL_VERSION = "3.1.12"
 
 BEHAVIOR = {
     -1: "nothing", 0: "<empty>", 1: "badminton", 2: "boxing", 3: "crossCountrySkiing",
@@ -97,7 +97,7 @@ ACCEPTABLE_LAST_HR_MISSING_MINUTES = 5
 
 
 def model_would_reject(met, motion, temperature, heart_rate, step_rows):
-    """Mirror of the model's `get_last_valid_time` (AAD 3.1.11 preprocessor).
+    """Mirror of the model's `get_last_valid_time` (AAD 3.1.12 preprocessor).
 
     With fewer than MIN_VALID_METS worn MET minutes before the last motion sample the
     valid window collapses to minute 0 and the graph indexes an empty MET tensor.
