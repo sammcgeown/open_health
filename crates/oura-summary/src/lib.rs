@@ -584,6 +584,9 @@ const MIN_LONG_SLEEP_DS: i64 = 3 * 60 * 60 * 10;
 /// A run of nocturnal-only events shorter than this is not called a night on its own.
 const MIN_DERIVED_BED_DS: i64 = 60 * 60 * 10;
 const MIN_PREMATURE_END_EVIDENCE_DS: i64 = 30 * 60 * 10;
+/// The longest gap after a short doze (< [`MIN_DERIVED_BED_DS`]) that still joins it
+/// to the sleep that follows.
+const MAX_DOZE_BREAK_DS: i64 = 15 * 60 * 10;
 /// How much battery history the summary carries (see `battery_history`).
 const BATTERY_HISTORY_DAYS: i64 = 14;
 /// Longest silence in the sleep streams that still carries a night past the ring's own
@@ -676,36 +679,87 @@ struct RingSleep {
     codes: Vec<i64>,
 }
 
+/// Where the ring said a sleep it analysed lay, sent in the same burst as that
+/// sleep's `sleep_phase_data` pages: a `bedtime_period` (exact start/end `ds`) or a
+/// `sleep_summary_1` (start/end as minutes before the burst).
+#[derive(Clone, Copy, Debug)]
+struct SleepMarker {
+    /// `ds` at which the ring emitted the marker.
+    emitted_ds: i64,
+    captured_unix: i64,
+    start_ds: i64,
+    end_ds: i64,
+    /// `bedtime_period` (exact) rather than `sleep_summary_1` (minute resolution).
+    exact: bool,
+}
+
+/// How far apart two records of the same sleep's bounds may be.
+const SAME_SLEEP_SLACK_DS: i64 = 3 * 60 * 10;
+
+/// How far a page burst may trail the marker sent with it. Observed: seconds.
+const SLEEP_MARKER_MAX_LEAD_DS: i64 = 10 * 60 * 10;
+
 /// Assemble `sleep_phase_data` pages into analysed sleeps and place them in time.
 ///
 /// Pages arrive as a burst with `header` counting up from zero, so a header that does
 /// not follow the previous one starts a new sleep. A page carries only the `ds` at
-/// which the ring emitted it — writing happens when analysis finishes, i.e. at the end
-/// of the sleep — so a run ends at its last page and runs back at 30 s an epoch.
-fn ring_sleep_runs(pages: &[(i64, i64, i64, Vec<i64>)]) -> Vec<RingSleep> {
+/// which the ring emitted it, and the ring emits a sleep's pages one to five hours
+/// after the sleep ends, right after the `bedtime_period` / `sleep_summary_1` that
+/// says where the sleep lay. A run is placed from that marker: it starts at the
+/// marker's start, 30 s an epoch, and never runs past the marker's end. Only a burst
+/// with no marker falls back to ending at its last page.
+fn ring_sleep_runs(
+    pages: &[(i64, i64, i64, Vec<i64>)],
+    markers: &[SleepMarker],
+) -> Vec<RingSleep> {
     let epoch_ds = (RING_STAGE_EPOCH_S * 10.0) as i64;
-    let mut runs: Vec<RingSleep> = Vec::new();
+    // (run, first page ds)
+    let mut runs: Vec<(RingSleep, i64)> = Vec::new();
     let mut previous_page = -1i64;
     for (ds, captured, page, codes) in pages {
         match runs.last_mut() {
-            Some(run) if *page == previous_page + 1 => {
+            Some((run, _)) if *page == previous_page + 1 => {
                 run.end_ds = *ds;
                 run.captured_unix = *captured;
                 run.codes.extend_from_slice(codes);
             }
-            _ => runs.push(RingSleep {
-                start_ds: *ds,
-                end_ds: *ds,
-                captured_unix: *captured,
-                codes: codes.clone(),
-            }),
+            _ => runs.push((
+                RingSleep {
+                    start_ds: *ds,
+                    end_ds: *ds,
+                    captured_unix: *captured,
+                    codes: codes.clone(),
+                },
+                *ds,
+            )),
         }
         previous_page = *page;
     }
-    for run in &mut runs {
-        run.start_ds = run.end_ds - run.codes.len() as i64 * epoch_ds;
-    }
-    runs
+    runs.into_iter()
+        .map(|(mut run, first_page_ds)| {
+            // the marker sent just before this burst, in the same sync (the ds
+            // counter restarts on a reboot, so the capture time keeps epochs apart)
+            let marker = markers
+                .iter()
+                .filter(|m| {
+                    (0..=SLEEP_MARKER_MAX_LEAD_DS).contains(&(first_page_ds - m.emitted_ds))
+                        && (m.captured_unix - run.captured_unix).abs() <= 86_400
+                        && m.end_ds > m.start_ds
+                        && m.end_ds <= m.emitted_ds
+                })
+                .max_by_key(|m| (m.exact, m.emitted_ds));
+            match marker {
+                Some(m) => {
+                    let epochs = ((m.end_ds - m.start_ds + epoch_ds - 1) / epoch_ds) as usize;
+                    run.codes.truncate(epochs);
+                    run.start_ds = m.start_ds;
+                    run.end_ds = (m.start_ds + run.codes.len() as i64 * epoch_ds).min(m.end_ds);
+                }
+                None => run.start_ds = run.end_ds - run.codes.len() as i64 * epoch_ds,
+            }
+            run
+        })
+        .collect()
 }
 
 /// One `sleep_phase_data` stage epoch, in the codes the rest of the pipeline speaks:
@@ -732,16 +786,12 @@ const RING_STAGE_EPOCH_S: f64 = 30.0;
 /// model-free build.
 ///
 /// **Placing it in time.** The pages carry no timestamp of their own — their `ds` is
-/// when the ring emitted them, not when you slept. Anchoring the run to END at the
-/// last page's emission and running back at 30 s an epoch was checked against the
-/// ring's independent per-window record for the night in question:
-///
-/// | | median HR | median motion | `sleep_state`=1 |
-/// |---|---|---|---|
-/// | inside the inferred window | 58.5 | 0 | 79% |
-/// | in bed before it | 76.8 | 5 | 20% |
-///
-/// Asleep versus awake-in-bed, from data the hypnogram never touched. The anchor holds.
+/// when the ring emitted them, not when you slept, and that is one to five hours
+/// after the sleep ended. Each burst follows, by seconds, a `bedtime_period` and a
+/// `sleep_summary_1` giving the sleep's bounds; the page count matches that window
+/// (e.g. 19 pages = 988 epochs for a 8.25 h bedtime). [`ring_sleep_runs`] places the
+/// run from them. Anchoring the run to end at the emission instead put every night
+/// a second time, hours late.
 ///
 /// Unanalysed epochs are unknown (0), not evidence of wakefulness. Partial
 /// coverage must not manufacture sleep latency, efficiency or sleep debt.
@@ -1379,11 +1429,12 @@ fn beds_from_sleep_signal(
     unix_s_at: impl Fn(i64, i64) -> f64 + Copy,
 ) -> Vec<BedPeriod> {
     let mut derived: Vec<BedPeriod> = Vec::new();
+    // A staged sleep and the `bedtime_period` sent with it can disagree by a minute
+    // (`sleep_summary_1` has minute resolution); that is the same sleep, not two.
     let covered = |start: i64, end: i64, derived: &[BedPeriod]| {
-        explicit
-            .iter()
-            .chain(derived.iter())
-            .any(|bed| bed.start_ds <= start && end <= bed.end_ds)
+        explicit.iter().chain(derived.iter()).any(|bed| {
+            bed.start_ds - SAME_SLEEP_SLACK_DS <= start && end <= bed.end_ds + SAME_SLEEP_SLACK_DS
+        })
     };
 
     // 1. the ring's own analysed sleeps
@@ -1426,31 +1477,53 @@ fn beds_from_sleep_signal(
     runs.push(run);
 
     for (start, end) in runs {
-        // Where the ring staged a sleep inside this run, the staged sleep IS the
-        // answer for that stretch — a fallback period spanning it would double the
-        // night, and the longer of the two would swallow the HRV and pulse samples
-        // that belong to the real one.
-        if ring_sleeps
+        // What the ring itself staged or declared inside this run.
+        let mut declared: Vec<(i64, i64)> = ring_sleeps
             .iter()
-            .any(|run| run.start_ds < end.0 && start.0 < run.end_ds)
-        {
+            .map(|run| (run.start_ds, run.end_ds))
+            .chain(explicit.iter().map(|bed| (bed.start_ds, bed.end_ds)))
+            .filter(|(from, to)| *from < end.0 && start.0 < *to)
+            .collect();
+        // Where the ring declared a real night here, that night IS the answer for this
+        // stretch — a fallback period spanning it would double the night, and the
+        // longer of the two would swallow the HRV and pulse samples of the real one.
+        if declared.iter().any(|(from, to)| to - from >= MIN_LONG_SLEEP_DS) {
             continue;
         }
-        let Some((asleep_from, asleep_to)) = asleep_span(&sleep_state, start.0, end.0) else {
-            continue;
-        };
-        if asleep_to - asleep_from < MIN_DERIVED_BED_DS || covered(asleep_from, asleep_to, &derived)
-        {
-            continue;
+        // Only short dozes (an evening on the sofa): they are answers for their own
+        // minutes, not for the night. Look for the night in what is left, which is
+        // what happens until the ring sends its record of a night (hours after it).
+        declared.sort_unstable();
+        let mut pieces: Vec<(i64, i64)> = Vec::new();
+        let mut cursor = start.0;
+        for (from, to) in declared {
+            if from > cursor {
+                pieces.push((cursor, from));
+            }
+            cursor = cursor.max(to);
         }
-        derived.push(BedPeriod {
-            start_ds: asleep_from,
-            end_ds: asleep_to,
-            raw_start_ds: asleep_from,
-            raw_end_ds: asleep_to,
-            captured_unix: end.1,
-            staged: false,
-        });
+        if cursor < end.0 {
+            pieces.push((cursor, end.0));
+        }
+        for (from, to) in pieces {
+            let Some((asleep_from, asleep_to)) = asleep_span(sleep_state, from, to) else {
+                continue;
+            };
+            if asleep_to - asleep_from < MIN_DERIVED_BED_DS
+                || !tracked_as_sleep(sleep_state, asleep_from, asleep_to)
+                || covered(asleep_from, asleep_to, &derived)
+            {
+                continue;
+            }
+            derived.push(BedPeriod {
+                start_ds: asleep_from,
+                end_ds: asleep_to,
+                raw_start_ds: asleep_from,
+                raw_end_ds: asleep_to,
+                captured_unix: end.1,
+                staged: false,
+            });
+        }
     }
     derived
 }
@@ -1490,6 +1563,27 @@ fn asleep_regions(sleep_state: &[(i64, i64)]) -> Vec<(i64, i64)> {
 /// First and last moment inside `[from_ds, to_ds]` where the ring's own `sleep_state`
 /// says you were asleep, smoothed by [`SLEEP_STATE_SMOOTHING`]. `None` when the ring
 /// never called it sleep.
+/// Whether the ring was tracking `[from_ds, to_ds]` as a sleep: a sleep found only from
+/// `sleep_state` needs the state reported densely and mostly asleep. While it tracks a
+/// sleep a Gen 3 reports a window every 30 s (observed 110–120 an hour across real
+/// nights, 57–78 % asleep); in the day it reports sparsely (18–26 an hour), and a
+/// still spell at a desk flips it on now and then — first-to-last of those flickers
+/// spans hours that are not a nap.
+fn tracked_as_sleep(sleep_state: &[(i64, i64)], from_ds: i64, to_ds: i64) -> bool {
+    let (asleep, all) = sleep_state
+        .iter()
+        .filter(|(ds, _)| (from_ds..=to_ds).contains(ds))
+        .fold((0usize, 0usize), |(a, n), (_, state)| (a + usize::from(*state == 1), n + 1));
+    let hours = (to_ds - from_ds) as f64 / 36_000.0;
+    hours > 0.0
+        && all as f64 / hours >= MIN_SLEEP_STATE_PER_HOUR
+        && asleep as f64 >= all as f64 * MIN_DERIVED_ASLEEP_SHARE
+}
+
+/// Half the 30 s cadence the ring keeps while it tracks a sleep.
+const MIN_SLEEP_STATE_PER_HOUR: f64 = 60.0;
+const MIN_DERIVED_ASLEEP_SHARE: f64 = 0.5;
+
 fn asleep_span(sleep_state: &[(i64, i64)], from_ds: i64, to_ds: i64) -> Option<(i64, i64)> {
     let window: Vec<(i64, i64)> = sleep_state
         .iter()
@@ -1543,7 +1637,12 @@ fn normalize_bed_periods(
                 - unix_s_at(previous.end_ds, previous.captured_unix);
             let same_epoch =
                 (wall_gap_s - raw_gap_ds as f64 / 10.0).abs() <= EPOCH_ALIGNMENT_SLACK_S;
+            // A night broken by waking is long before the break; a doze on the sofa
+            // is not, and the gap after it is getting up, however sleepy the evening.
+            let broken_night = previous.raw_end_ds - previous.raw_start_ds >= MIN_DERIVED_BED_DS
+                || raw_gap_ds <= MAX_DOZE_BREAK_DS;
             if same_epoch
+                && broken_night
                 && raw_gap_ds <= MAX_BED_BREAK_DS
                 && wall_gap_s <= MAX_BED_BREAK_DS as f64 / 10.0
                 && raw_gap_ds >= -MAX_SLEEP_SIGNAL_EXTENSION_DS
@@ -1573,14 +1672,27 @@ fn normalize_bed_periods(
         .collect();
 
     let mut periods = merge_adjacent(periods);
+    // Any declared period is a wall too, staged or not: the ring said where that
+    // sleep began, so the one before it ended before it.
+    let declared_starts: Vec<i64> = periods.iter().map(|bed| bed.start_ds).collect();
     for period in &mut periods {
         if period.staged {
             continue;
         }
+        // A short doze is not a bedtime cut short: stretching it 3 h turns an evening
+        // on the sofa into the start of the night. It may run on a few minutes; the
+        // night itself, if the ring has not declared it yet, comes from
+        // `beds_from_sleep_signal`.
+        let max_extension_ds = if period.raw_end_ds - period.raw_start_ds < MIN_DERIVED_BED_DS {
+            MAX_DOZE_BREAK_DS
+        } else {
+            MAX_SLEEP_SIGNAL_EXTENSION_DS
+        };
         let original_end = period.end_ds;
         let end_unix = unix_s_at(original_end, period.captured_unix);
         let wall = staged_starts
             .iter()
+            .chain(declared_starts.iter())
             .copied()
             .filter(|start| *start > original_end)
             .min()
@@ -1588,7 +1700,7 @@ fn normalize_bed_periods(
         let mut continuation: Vec<i64> = Vec::new();
         for &(support_ds, support_captured) in sleep_support {
             let raw_delta_ds = support_ds - original_end;
-            if !(0..=MAX_SLEEP_SIGNAL_EXTENSION_DS).contains(&raw_delta_ds) || support_ds > wall {
+            if !(0..=max_extension_ds).contains(&raw_delta_ds) || support_ds > wall {
                 continue;
             }
             // A nocturnal event only means the ring was measuring. Where the ring also
@@ -1606,7 +1718,7 @@ fn normalize_bed_periods(
             let same_epoch =
                 (wall_delta_s - raw_delta_ds as f64 / 10.0).abs() <= EPOCH_ALIGNMENT_SLACK_S;
             if same_epoch
-                && (0.0..=MAX_SLEEP_SIGNAL_EXTENSION_DS as f64 / 10.0).contains(&wall_delta_s)
+                && (0.0..=max_extension_ds as f64 / 10.0).contains(&wall_delta_s)
             {
                 continuation.push(support_ds);
             }
@@ -2112,6 +2224,7 @@ pub fn build_summary(
     let mut raw_beds: Vec<BedPeriod> = Vec::new();
     let mut sleep_support: Vec<(i64, i64)> = Vec::new();
     let mut ring_hypnogram_pages: Vec<(i64, i64, i64, Vec<i64>)> = Vec::new();
+    let mut sleep_markers: Vec<SleepMarker> = Vec::new();
     // (ds, sleep_state) straight from the ring: its own asleep/awake call per window.
     let mut ring_sleep_state: Vec<(i64, i64)> = Vec::new();
     let mut pulse_support: Vec<(i64, i64, usize)> = Vec::new();
@@ -2141,6 +2254,13 @@ pub fn build_summary(
                 if let (Some(s), Some(e)) =
                     (v["bedtime_start_ds"].as_i64(), v["bedtime_end_ds"].as_i64())
                 {
+                    sleep_markers.push(SleepMarker {
+                        emitted_ds: *ds,
+                        captured_unix: *cu,
+                        start_ds: s,
+                        end_ds: e,
+                        exact: true,
+                    });
                     match raw_beds.iter_mut().find(|bed| {
                         bed.start_ds == s
                             && (unix_s_at(bed.start_ds, bed.captured_unix) - unix_s_at(s, *cu))
@@ -2161,6 +2281,21 @@ pub fn build_summary(
                             staged: false,
                         }),
                     }
+                }
+            }
+        }
+        if n == "sleep_summary_1" {
+            if let Ok(v) = serde_json::from_str::<Value>(jstr) {
+                if let (Some(start_min), Some(end_min)) =
+                    (v["start_offset_min"].as_i64(), v["end_offset_min"].as_i64())
+                {
+                    sleep_markers.push(SleepMarker {
+                        emitted_ds: *ds,
+                        captured_unix: *cu,
+                        start_ds: ds - start_min * 600,
+                        end_ds: ds - end_min * 600,
+                        exact: false,
+                    });
                 }
             }
         }
@@ -2222,7 +2357,7 @@ pub fn build_summary(
             }
         }
     }
-    let ring_sleeps = ring_sleep_runs(&ring_hypnogram_pages);
+    let ring_sleeps = ring_sleep_runs(&ring_hypnogram_pages, &sleep_markers);
     raw_beds.extend(beds_from_sleep_signal(
         &raw_beds,
         &ring_sleeps,
@@ -3276,6 +3411,68 @@ mod tests {
         assert!(few.iter().all(|p| (p[1] - 15.0).abs() < 1e-9), "{few:?}");
     }
 
+    #[test]
+    fn ring_hypnogram_is_placed_by_its_bedtime_marker_not_by_when_it_was_sent() {
+        // Real shape (Gen 3, 12-08 night): a 23:11 -> 07:26 bedtime_period sent at
+        // 08:35, then 19 pages of 52 epochs 8 s later. Times here in ds from 23:11.
+        let (start, end) = (0i64, 297_000i64); // 8.25 h
+        let sent = end + 41_000; // ~1 h 9 min after waking
+        let markers = [
+            SleepMarker {
+                emitted_ds: sent,
+                captured_unix: 1_000,
+                start_ds: start,
+                end_ds: end,
+                exact: true,
+            },
+            // the minute-resolution summary that comes with it
+            SleepMarker {
+                emitted_ds: sent + 1,
+                captured_unix: 1_000,
+                start_ds: start + 600,
+                end_ds: end,
+                exact: false,
+            },
+        ];
+        let pages: Vec<(i64, i64, i64, Vec<i64>)> =
+            (0..19).map(|i| (sent + 80 + i, 1_000, i, vec![2; 52])).collect();
+        let runs = ring_sleep_runs(&pages, &markers);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].start_ds, start, "starts at bedtime, not 8 h before the send");
+        assert_eq!(runs[0].codes.len(), 988);
+        assert_eq!(runs[0].end_ds, start + 988 * 300);
+
+        // a padded last page never runs past the bedtime end
+        let padded: Vec<(i64, i64, i64, Vec<i64>)> =
+            (0..20).map(|i| (sent + 80 + i, 1_000, i, vec![2; 52])).collect();
+        let long = ring_sleep_runs(&padded, &markers);
+        assert_eq!(long[0].codes.len(), 990);
+        assert_eq!(long[0].end_ds, end);
+
+        // ...so the derived sleep is the declared bedtime, not a second night hours later
+        let explicit = [BedPeriod {
+            start_ds: start,
+            end_ds: end,
+            raw_start_ds: start,
+            raw_end_ds: end,
+            captured_unix: 1_000,
+            staged: false,
+        }];
+        let derived = beds_from_sleep_signal(&explicit, &runs, &[], &[], |ds, _| ds as f64 / 10.0);
+        let spans = |beds: &[BedPeriod]| -> Vec<(i64, i64)> {
+            beds.iter().map(|b| (b.start_ds, b.end_ds)).collect()
+        };
+        assert!(derived.is_empty(), "{:?}", spans(&derived));
+
+        // a burst nothing describes keeps the old placement: ending where it was sent
+        let lone = ring_sleep_runs(&pages, &[]);
+        assert_eq!(lone[0].end_ds, sent + 80 + 18);
+        assert_eq!(lone[0].start_ds, sent + 80 + 18 - 19 * 52 * 300);
+        // a marker from another sync (a reboot reuses ds) is not borrowed
+        let other_sync = [SleepMarker { captured_unix: 1_000 + 3 * 86_400, ..markers[0] }];
+        assert_eq!(ring_sleep_runs(&pages, &other_sync)[0].end_ds, sent + 80 + 18);
+    }
+
     fn bed(start_ds: i64, end_ds: i64) -> BedPeriod {
         BedPeriod {
             start_ds,
@@ -3583,6 +3780,85 @@ mod tests {
             |ds, _| ds as f64 / 10.0,
         );
         assert_eq!(got[0].end_ds, 0);
+    }
+
+    #[test]
+    fn an_evening_doze_is_neither_stretched_nor_merged_into_the_night() {
+        let minute = 60 * 10;
+        let secs = |ds: i64, _| ds as f64 / 10.0;
+        // 11-27: a 56-min doze, up for an hour, then the ring's 9.5 h night
+        let doze = bed(0, 56 * minute);
+        let night = bed(116 * minute, 116 * minute + 570 * minute);
+        // the ring kept measuring through the gap (every 5 min) and called most of it sleep
+        let support: Vec<(i64, i64)> =
+            (0..night.end_ds).step_by(5 * minute as usize).map(|ds| (ds, 1)).collect();
+        let state: Vec<(i64, i64)> = (0..night.end_ds)
+            .step_by(minute as usize)
+            .map(|ds| (ds, 1))
+            .collect();
+        let got = normalize_bed_periods(vec![doze, night], &support, &[], &state, secs);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[1].start_ds, night.start_ds, "the night starts when the ring said");
+        assert!(got[0].end_ds <= doze.end_ds + 15 * minute, "doze ran on to {}", got[0].end_ds);
+
+        // a long sleep broken by a wake still rejoins (brief_wake_does_not_split_one_night)
+        let first = bed(0, 4 * 60 * minute);
+        let rest = bed(4 * 60 * minute + 40 * minute, 8 * 60 * minute);
+        let got = normalize_bed_periods(vec![first, rest], &[], &[], &[], secs);
+        assert_eq!(got.len(), 1);
+
+        // two dozes 10 min apart are one doze
+        let got = normalize_bed_periods(
+            vec![bed(0, 18 * minute), bed(28 * minute, 60 * minute)],
+            &[],
+            &[],
+            &[],
+            secs,
+        );
+        assert_eq!(got.len(), 1);
+    }
+
+    #[test]
+    fn the_night_is_found_around_evening_dozes_before_the_ring_declares_it() {
+        // 12-10: the ring has declared only two evening dozes (staged), and not yet the
+        // night after them; its sleep streams and sleep_state cover the whole evening.
+        let minute = 60 * 10;
+        let secs = |ds: i64, _| ds as f64 / 10.0;
+        let dozes = [(0, 18 * minute), (37 * minute, 69 * minute)];
+        let explicit: Vec<BedPeriod> = dozes.iter().map(|&(s, e)| bed(s, e)).collect();
+        let staged: Vec<RingSleep> = dozes
+            .iter()
+            .map(|&(s, e)| RingSleep {
+                start_ds: s,
+                end_ds: e,
+                captured_unix: 1,
+                codes: vec![2; ((e - s) / 300) as usize],
+            })
+            .collect();
+        let end = 9 * 60 * minute;
+        let support: Vec<(i64, i64)> =
+            (0..=end).step_by(5 * minute as usize).map(|ds| (ds, 1)).collect();
+        // awake between the dozes and for 20 min after the second, asleep from 89 min on
+        let state: Vec<(i64, i64)> = (0..=end)
+            .step_by(minute as usize)
+            .map(|ds| {
+                let dozing = ds < 18 * minute || (37 * minute..69 * minute).contains(&ds);
+                (ds, i64::from(dozing || ds >= 89 * minute))
+            })
+            .collect();
+        let spans = |beds: &[BedPeriod]| -> Vec<(i64, i64)> {
+            beds.iter().map(|b| (b.start_ds, b.end_ds)).collect()
+        };
+        let derived = beds_from_sleep_signal(&explicit, &staged, &support, &state, secs);
+        assert_eq!(derived.len(), 1, "{:?}", spans(&derived));
+        let start = derived[0].start_ds;
+        assert!((88 * minute..=91 * minute).contains(&start), "{start}");
+        assert!(derived[0].end_ds >= end - 3 * minute);
+
+        // once the ring declares the night, it alone answers for the stretch
+        let mut with_night = explicit.clone();
+        with_night.push(bed(90 * minute, end));
+        assert!(beds_from_sleep_signal(&with_night, &staged, &support, &state, secs).is_empty());
     }
 
     #[test]
