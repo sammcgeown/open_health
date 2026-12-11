@@ -258,7 +258,9 @@ Both read from local directories (`OURA_BLOOD_FILES`, `OURA_DNA_FILES`), and
    - The illness runner now honours `OURA_MODELS_DIR`.
 4. ✅ **`oura agent` + LaunchAgent plist**, scheduled sync → push
    (`deploy/macos/install-agent.sh`). Implementation notes:
-   - Sync runs as a child `oura sync` with a 15 min kill timeout. That code is now
+   - Sync runs as a child `oura sync`, stopped once it has saved nothing for 5 min
+     (`--sync-timeout`) or after 1 h. A slow link that keeps delivering batches is
+     left to finish, and a stopped sync resumes from its checkpoint. That code is
      shared with the dashboard's Sync button in `sync_runner.rs`.
    - The token comes from a file or the macOS Keychain (`--token-keychain`), and
      `oura push` accepts either too.

@@ -8,13 +8,23 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 
-/// How long one sync attempt may take before it is killed. A first sync of a ring
-/// with weeks of history takes a few minutes; anything far beyond that is a wedged
-/// BLE connection. Killing it is safe: the cursor only advances once a drain has
-/// been committed, and re-received events are deduplicated.
-pub const SYNC_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How long a sync may go without saving anything before it is stopped as wedged.
+/// Covers the scan (40 s), connecting, and the ring's sleep analysis, which all come
+/// before the first save. A slow link that keeps delivering batches is never stopped
+/// by this: every saved batch resets the clock.
+///
+/// Stopping a sync is safe: events are saved as each batch arrives, the cursor is
+/// checkpointed per batch, and re-received events are deduplicated, so the next sync
+/// resumes where this one got to.
+pub const SYNC_STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// Drain the ring into `db`. Returns the last stdout line on success.
+/// The longest one sync may run however well it is going, so the agent's schedule
+/// and the dashboard's Sync button always get an answer. A backlog bigger than this
+/// finishes over the following syncs.
+pub const SYNC_MAX_DURATION: Duration = Duration::from_secs(60 * 60);
+
+/// Drain the ring into `db`. Returns the last stdout line on success. The sync is
+/// stopped once it has saved nothing for `stall`, or after [`SYNC_MAX_DURATION`].
 ///
 /// BLE scanning on macOS is flaky: the ring advertises only periodically (and not at
 /// all for a few seconds after a disconnect), so a single short scan often misses a
@@ -24,7 +34,7 @@ pub fn run_sync(
     db: &Path,
     name: &str,
     key_file: Option<&Path>,
-    timeout: Duration,
+    stall: Duration,
 ) -> Result<String> {
     let exe = std::env::current_exe().context("locating oura binary")?;
     let mut last = String::from("sync failed");
@@ -40,7 +50,12 @@ pub fn run_sync(
             c.arg("--key-file").arg(k);
         }
         c.arg("sync");
-        let out = output_with_timeout(c, timeout)?;
+        let watchdog = Watchdog {
+            stall,
+            max: SYNC_MAX_DURATION,
+            progress: || db_fingerprint(db),
+        };
+        let out = output_with_watchdog(c, watchdog)?;
         if out.status.success() {
             return Ok(summary_line(&String::from_utf8_lossy(&out.stdout)));
         }
@@ -86,9 +101,44 @@ fn summary_line(stdout: &str) -> String {
         .to_string()
 }
 
-/// `Command::output`, but the child is killed after `timeout`. Output is collected
-/// on threads so a chatty child can't block on a full pipe while we wait.
-fn output_with_timeout(mut c: Command, timeout: Duration) -> Result<std::process::Output> {
+/// When to stop a child: after `stall` with no change in `progress`, or after `max`.
+struct Watchdog<P> {
+    stall: Duration,
+    max: Duration,
+    progress: P,
+}
+
+/// Size and modification time of the database and its write-ahead log: they change
+/// whenever `oura sync` commits a batch, and on nothing else it does.
+fn db_fingerprint(db: &Path) -> Vec<Option<(u64, std::time::SystemTime)>> {
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    [db.to_path_buf(), wal.into()]
+        .iter()
+        .map(|p| {
+            let m = std::fs::metadata(p).ok()?;
+            Some((m.len(), m.modified().ok()?))
+        })
+        .collect()
+}
+
+fn minutes(d: Duration) -> String {
+    match d.as_secs() {
+        s if s % 60 == 0 => format!("{} min", s / 60),
+        s => format!("{s} s"),
+    }
+}
+
+/// `Command::output`, but the child is killed when the watchdog says so. Output is
+/// collected on threads so a chatty child can't block on a full pipe while we wait.
+fn output_with_watchdog<P, F>(
+    mut c: Command,
+    watchdog: Watchdog<P>,
+) -> Result<std::process::Output>
+where
+    P: Fn() -> F,
+    F: PartialEq,
+{
     let mut child = c
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -107,18 +157,38 @@ fn output_with_timeout(mut c: Command, timeout: Duration) -> Result<std::process
     let out_h = read(child.stdout.take().map(|p| Box::new(p) as _));
     let err_h = read(child.stderr.take().map(|p| Box::new(p) as _));
 
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let mut seen = (watchdog.progress)();
+    let mut last_progress = started;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        let current = (watchdog.progress)();
+        if current != seen {
+            seen = current;
+            last_progress = now;
+        }
+        let stopped = if now.duration_since(last_progress) >= watchdog.stall {
+            Some(format!(
+                "sync stalled: nothing received for {} so it was stopped \
+                 (anything already received is kept)",
+                minutes(watchdog.stall)
+            ))
+        } else if now.duration_since(started) >= watchdog.max {
+            Some(format!(
+                "sync was still running after {} and was stopped; the next sync \
+                 carries on from where it got to",
+                minutes(watchdog.max)
+            ))
+        } else {
+            None
+        };
+        if let Some(message) = stopped {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(anyhow!(
-                "sync timed out after {} s and was stopped",
-                timeout.as_secs()
-            ));
+            return Err(anyhow!(message));
         }
         std::thread::sleep(Duration::from_millis(250));
     };
@@ -227,21 +297,70 @@ pub fn run_feature(
 mod tests {
     use super::*;
 
+    fn no_progress() {}
+
     #[test]
-    fn timeout_kills_a_hung_child() {
+    fn a_child_that_saves_nothing_is_stopped_after_the_stall_time() {
         let mut c = Command::new("sleep");
         c.arg("30");
         let t = Instant::now();
-        let err = output_with_timeout(c, Duration::from_millis(300)).unwrap_err();
-        assert!(err.to_string().contains("timed out"));
+        let watchdog = Watchdog {
+            stall: Duration::from_millis(300),
+            max: Duration::from_secs(60),
+            progress: no_progress,
+        };
+        let err = output_with_watchdog(c, watchdog).unwrap_err();
+        assert!(err.to_string().contains("sync stalled"), "{err}");
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_slow_child_that_keeps_saving_runs_past_the_stall_time() {
+        // writes a "batch" every 100 ms for ~1.5 s: five stall periods, never stalled
+        let dir = std::env::temp_dir().join(format!("oura-watchdog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("oura.db");
+        let _ = std::fs::remove_file(&db);
+        let mut c = Command::new("sh");
+        c.arg("-c")
+            .arg("for i in $(seq 1 15); do echo x >> \"$0\"; sleep 0.1; done; echo done")
+            .arg(&db);
+        let watchdog = Watchdog {
+            stall: Duration::from_millis(300),
+            max: Duration::from_secs(60),
+            progress: || db_fingerprint(&db),
+        };
+        let out = output_with_watchdog(c, watchdog).unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+
+        // ...but not past the overall limit
+        let mut c = Command::new("sh");
+        c.arg("-c")
+            .arg("while true; do echo x >> \"$0\"; sleep 0.05; done")
+            .arg(&db);
+        let t = Instant::now();
+        let watchdog = Watchdog {
+            stall: Duration::from_millis(300),
+            max: Duration::from_millis(800),
+            progress: || db_fingerprint(&db),
+        };
+        let err = output_with_watchdog(c, watchdog).unwrap_err();
+        assert!(err.to_string().contains("still running"), "{err}");
+        assert!(t.elapsed() < Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn output_is_collected() {
         let mut c = Command::new("sh");
         c.args(["-c", "echo out; echo err >&2"]);
-        let out = output_with_timeout(c, Duration::from_secs(10)).unwrap();
+        let watchdog = Watchdog {
+            stall: Duration::from_secs(10),
+            max: Duration::from_secs(10),
+            progress: no_progress,
+        };
+        let out = output_with_watchdog(c, watchdog).unwrap();
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout), "out\n");
         assert_eq!(String::from_utf8_lossy(&out.stderr), "err\n");

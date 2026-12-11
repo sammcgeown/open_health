@@ -393,8 +393,9 @@ enum Command {
         /// Time between cycles, e.g. 15m, 1h, 900 (seconds). Minimum 60 s.
         #[arg(long, default_value = "15m", value_parser = agent::parse_interval)]
         interval: std::time::Duration,
-        /// Stop a sync that runs longer than this (a wedged BLE connection).
-        #[arg(long, default_value = "15m", value_parser = agent::parse_interval)]
+        /// Stop a sync that has saved nothing for this long (a wedged BLE
+        /// connection). A slow sync that keeps receiving is left to run, up to 1 h.
+        #[arg(long, default_value = "5m", value_parser = agent::parse_interval)]
         sync_timeout: std::time::Duration,
         /// Push only; don't touch Bluetooth (e.g. while another tool owns the ring).
         #[arg(long)]
@@ -1873,7 +1874,7 @@ mod tests {
             panic!("wrong command")
         };
         assert_eq!(interval.as_secs(), 3600);
-        assert_eq!(sync_timeout.as_secs(), 900);
+        assert_eq!(sync_timeout.as_secs(), 300);
         assert!(!no_sync && !once);
         assert!(Cli::try_parse_from([
             "oura", "agent", "--server", "https://h", "--token-file", "t", "--token-keychain", "k",

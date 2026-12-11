@@ -230,14 +230,14 @@ async fn cycle(opts: &AgentOpts) -> Outcome {
     let mut ok = true;
     let mut parts = Vec::new();
     if opts.sync {
-        let (db, name, key, timeout) = (
+        let (db, name, key, stall) = (
             opts.db.clone(),
             opts.name.clone(),
             opts.key_file.clone(),
             opts.sync_timeout,
         );
         let res = tokio::task::spawn_blocking(move || {
-            crate::sync_runner::run_sync(&db, &name, key.as_deref(), timeout)
+            crate::sync_runner::run_sync(&db, &name, key.as_deref(), stall)
         })
         .await;
         match res {

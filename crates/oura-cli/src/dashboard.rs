@@ -1224,8 +1224,8 @@ async fn api_sync(State(st): State<AppState>) -> Response {
     };
     let (db, name, key_file) = (st.db.clone(), st.name.clone(), st.key_file.clone());
     let sync = move || {
-        let timeout = crate::sync_runner::SYNC_TIMEOUT;
-        crate::sync_runner::run_sync(&db, &name, key_file.as_deref(), timeout)
+        let stall = crate::sync_runner::SYNC_STALL_TIMEOUT;
+        crate::sync_runner::run_sync(&db, &name, key_file.as_deref(), stall)
     };
     match tokio::task::spawn_blocking(sync).await {
         Ok(Ok(msg)) => json_resp(&json!({ "ok": true, "message": msg })),
