@@ -4,11 +4,19 @@
 //! new rows to the dashboard server (`oura push`). Meant to run as a per-user
 //! LaunchAgent (deploy/macos/), which is where the Bluetooth permission lives.
 //!
+//! Between cycles it also long-polls the server for *commands* (phase 5: the
+//! dashboard's Sync button and capability toggles in remote mode, see
+//! `commands.rs`), runs them against the ring and reports the outcome. A shared
+//! lock keeps a command and a scheduled cycle from using Bluetooth at once.
+//!
 //! The agent keeps no state of its own: the local DB is the source of truth and the
 //! server owns the push watermark.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+use serde_json::{json, Value};
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -145,17 +153,32 @@ pub async fn run(opts: AgentOpts) -> Result<()> {
         opts.db.display()
     );
 
+    let opts = Arc::new(opts);
+    let ble = Arc::new(tokio::sync::Mutex::new(()));
+    // commands from the dashboard (remote mode); not for a one-shot run
+    let commands = (!opts.once).then(|| tokio::spawn(command_loop(opts.clone(), ble.clone())));
+    let result = scheduled_loop(&opts, &ble).await;
+    if let Some(task) = commands {
+        task.abort();
+    }
+    result
+}
+
+async fn scheduled_loop(opts: &AgentOpts, ble: &tokio::sync::Mutex<()>) -> Result<()> {
     loop {
         let started = SystemTime::now();
-        let ok = tokio::select! {
-            ok = cycle(&opts) => ok,
+        let outcome = tokio::select! {
+            outcome = async {
+                let _ring = ble.lock().await;
+                cycle(opts).await
+            } => outcome,
             _ = shutdown_signal() => {
                 tracing::info!("agent stopping");
                 return Ok(());
             }
         };
         if opts.once {
-            return if ok {
+            return if outcome.ok {
                 Ok(())
             } else {
                 Err(anyhow!("agent cycle failed (see log above)"))
@@ -168,10 +191,18 @@ pub async fn run(opts: AgentOpts) -> Result<()> {
     }
 }
 
+/// What a cycle did: whether every step worked, and a one-line summary for the
+/// dashboard when the cycle was a Sync command.
+struct Outcome {
+    ok: bool,
+    message: String,
+}
+
 /// One sync → push. Both steps always run (a failed sync still pushes anything a
-/// previous cycle couldn't deliver); returns whether both succeeded.
-async fn cycle(opts: &AgentOpts) -> bool {
+/// previous cycle couldn't deliver).
+async fn cycle(opts: &AgentOpts) -> Outcome {
     let mut ok = true;
+    let mut parts = Vec::new();
     if opts.sync {
         let (db, name, key, timeout) = (
             opts.db.clone(),
@@ -184,14 +215,19 @@ async fn cycle(opts: &AgentOpts) -> bool {
         })
         .await;
         match res {
-            Ok(Ok(msg)) => tracing::info!("sync: {msg}"),
+            Ok(Ok(msg)) => {
+                tracing::info!("sync: {msg}");
+                parts.push(format!("Ring synced: {msg}"));
+            }
             Ok(Err(e)) => {
                 ok = false;
                 tracing::warn!("sync failed: {e:#}");
+                parts.push(format!("Sync failed: {e:#}"));
             }
             Err(e) => {
                 ok = false;
                 tracing::warn!("sync task failed: {e}");
+                parts.push(format!("Sync failed: {e}"));
             }
         }
     }
@@ -200,27 +236,203 @@ async fn cycle(opts: &AgentOpts) -> bool {
         Ok(t) => t,
         Err(e) => {
             tracing::warn!("push skipped: {e:#}");
-            return false;
+            parts.push(format!("push skipped: {e:#}"));
+            return Outcome {
+                ok: false,
+                message: parts.join("; "),
+            };
         }
     };
     let (db, server) = (opts.db.clone(), opts.server.clone());
     match tokio::task::spawn_blocking(move || push_once(&db, &server, &token)).await {
-        Ok(Ok(s)) => tracing::info!(
-            "push: {} new event(s), {} new reading(s) across {} serial(s)",
-            s.events_inserted,
-            s.readings_inserted,
-            s.serials
-        ),
+        Ok(Ok(s)) => {
+            tracing::info!(
+                "push: {} new event(s), {} new reading(s) across {} serial(s)",
+                s.events_inserted,
+                s.readings_inserted,
+                s.serials
+            );
+            parts.push(match s.events_inserted + s.readings_inserted {
+                0 => "nothing new to upload".to_string(),
+                n => format!("{n} new event(s) uploaded"),
+            });
+        }
         Ok(Err(e)) => {
             ok = false;
             tracing::warn!("push failed: {e:#}");
+            parts.push(format!("push failed: {e:#}"));
         }
         Err(e) => {
             ok = false;
             tracing::warn!("push task failed: {e}");
+            parts.push(format!("push failed: {e}"));
         }
     }
-    ok
+    Outcome {
+        ok,
+        message: parts.join("; "),
+    }
+}
+
+// ── commands from the dashboard (remote mode) ────────────────────────────────
+
+/// How long the server may hold one long-poll (it caps this at 25 s itself).
+const POLL_WAIT_S: u64 = 25;
+
+/// Long-poll the server for commands until the task is aborted. Quiet when the
+/// server doesn't offer commands (local mode or an older server): it checks again
+/// every 5 min. Connection failures are logged once, then again on recovery.
+async fn command_loop(opts: Arc<AgentOpts>, ble: Arc<tokio::sync::Mutex<()>>) {
+    let base = opts.server.trim_end_matches('/').to_string();
+    let http = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(POLL_WAIT_S + 20))
+        .build();
+    let mut failing = false;
+    let mut unsupported = false;
+    loop {
+        let token = match opts.token.read() {
+            Ok(t) => t,
+            Err(_) => {
+                // the scheduled push reports this; just wait for a fixed token
+                wait_until(SystemTime::now() + Duration::from_secs(60)).await;
+                continue;
+            }
+        };
+        let (h, b, t) = (http.clone(), base.clone(), token.clone());
+        let polled = tokio::task::spawn_blocking(move || poll_command(&h, &b, &t)).await;
+        let retry_in = match polled {
+            Ok(Ok(next)) => {
+                if failing || unsupported {
+                    tracing::info!("connected to the server's command queue");
+                }
+                (failing, unsupported) = (false, false);
+                if let Some(cmd) = next {
+                    let id = cmd["id"].as_str().unwrap_or_default().to_string();
+                    tracing::info!(%id, command = %cmd, "running a command from the dashboard");
+                    let outcome = run_command(&opts, &ble, &cmd).await;
+                    tracing::info!(%id, ok = outcome.ok, "{}", outcome.message);
+                    let (h, b) = (http.clone(), base.clone());
+                    let report = tokio::task::spawn_blocking(move || {
+                        report_result(&h, &b, &token, &id, &outcome)
+                    })
+                    .await;
+                    if let Ok(Err(e)) | Err(e) = report.map_err(anyhow::Error::from) {
+                        tracing::warn!("couldn't report the command result: {e:#}");
+                    }
+                }
+                None
+            }
+            Ok(Err(PollError::Unsupported)) => {
+                if !unsupported {
+                    tracing::info!(
+                        "the server doesn't take commands (it isn't in remote mode); \
+                         checking again every 5 min"
+                    );
+                    unsupported = true;
+                }
+                Some(Duration::from_secs(300))
+            }
+            Ok(Err(PollError::Other(e))) => {
+                if !failing {
+                    tracing::warn!("command poll failed: {e:#} (retrying every 30 s)");
+                    failing = true;
+                }
+                Some(Duration::from_secs(30))
+            }
+            Err(e) => {
+                tracing::warn!("command poll task failed: {e}");
+                Some(Duration::from_secs(30))
+            }
+        };
+        if let Some(d) = retry_in {
+            wait_until(SystemTime::now() + d).await;
+        }
+    }
+}
+
+enum PollError {
+    /// 404: the server has no command queue.
+    Unsupported,
+    Other(anyhow::Error),
+}
+
+/// One long-poll: `Some(command)` or `None` when the wait ended without one.
+fn poll_command(http: &ureq::Agent, base: &str, token: &str) -> Result<Option<Value>, PollError> {
+    let url = format!("{base}/api/agent/commands?wait={POLL_WAIT_S}");
+    match http
+        .get(&url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+    {
+        Ok(resp) if resp.status() == 204 => Ok(None),
+        Ok(resp) => {
+            let body = resp.into_string().map_err(|e| PollError::Other(e.into()))?;
+            serde_json::from_str(&body)
+                .map(Some)
+                .map_err(|e| PollError::Other(anyhow!("bad command from server: {e}")))
+        }
+        Err(ureq::Error::Status(404, _)) => Err(PollError::Unsupported),
+        Err(ureq::Error::Status(401, _)) => Err(PollError::Other(anyhow!(
+            "401 Unauthorized: the ingest token is missing or wrong"
+        ))),
+        Err(e) => Err(PollError::Other(e.into())),
+    }
+}
+
+fn report_result(
+    http: &ureq::Agent,
+    base: &str,
+    token: &str,
+    id: &str,
+    outcome: &Outcome,
+) -> Result<()> {
+    let url = format!("{base}/api/agent/commands/{id}/result");
+    let body = json!({ "ok": outcome.ok, "message": outcome.message }).to_string();
+    http.post(&url)
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("Content-Type", "application/json")
+        .send_string(&body)
+        .map_err(|e| anyhow!("POST {url}: {e}"))?;
+    Ok(())
+}
+
+/// Run one command under the Bluetooth lock (after any scheduled cycle finishes).
+async fn run_command(opts: &AgentOpts, ble: &tokio::sync::Mutex<()>, cmd: &Value) -> Outcome {
+    let fail = |message: String| Outcome { ok: false, message };
+    match cmd["kind"].as_str() {
+        Some("sync") => {
+            let _ring = ble.lock().await;
+            cycle(opts).await
+        }
+        Some("feature") => {
+            let feature = cmd["feature"].as_str().unwrap_or("").to_string();
+            let mode = cmd["mode"].as_str().unwrap_or("").to_string();
+            // checked here too: the agent never trusts the server with the ring
+            if let Err(e) = crate::sync_runner::check_feature(&feature, &mode) {
+                return fail(e.to_string());
+            }
+            if !opts.sync {
+                return fail(
+                    "The Mac agent runs with --no-sync, so it can't reach the ring.".into(),
+                );
+            }
+            let _ring = ble.lock().await;
+            let (db, name, key) = (opts.db.clone(), opts.name.clone(), opts.key_file.clone());
+            let res = tokio::task::spawn_blocking(move || {
+                crate::sync_runner::run_feature(&db, &name, key.as_deref(), &feature, &mode)
+            })
+            .await;
+            match res {
+                Ok(Ok(message)) => Outcome { ok: true, message },
+                Ok(Err(e)) => fail(format!("{e:#}")),
+                Err(e) => fail(e.to_string()),
+            }
+        }
+        other => fail(format!(
+            "This agent doesn't know the command {other:?}; upgrade `oura` on the Mac."
+        )),
+    }
 }
 
 fn push_once(db: &Path, server: &str, token: &str) -> Result<crate::push::PushSummary> {

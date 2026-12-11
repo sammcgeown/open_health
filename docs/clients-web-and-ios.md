@@ -216,6 +216,12 @@ has no `illness`) and the ring-clock warnings (`clock.warnings`). Still iOS-only
   (`hr_bins`, with a 15 min / 1 h switch); iOS `HeartRate.swift` still shows hourly bars.
 - **Live heart rate** panel: `POST /api/live-hr` streams beats from `oura live-hr`
   (one minute per session, stoppable) as newline-delimited JSON.
+- **Remote mode** (`--serve-mode remote`, `GET /api/config`): when the dashboard runs
+  on a server, Sync and capability toggles become commands for the Mac agent
+  (`commands.rs`), and live HR and the ring-key tools are off. Server-only by design:
+  the iOS app talks to the ring itself.
+- **`--disable-blood` / `--disable-dna`**: remove those pages. Neither page exists on
+  iOS.
 - **Models panel** (`GET /api/models`, `POST|DELETE /api/models/file`,
   `POST /api/models/assign`): lists each model slot and its file, and with
   `--allow-model-upload` uploads, deletes and re-points slots (`models.json`, read by

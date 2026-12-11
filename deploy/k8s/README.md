@@ -55,6 +55,8 @@ What's in the image:
 | `OURA_BLOOD_FILES` / `OURA_DNA_FILES` | `/var/lib/open-health/{blood,dna}` |
 | `OURA_ALLOWED_HOSTS` | *set by the overlay*: the hostname browsers use, comma-separated |
 | `OURA_INGEST_TOKEN_FILE` | *set by the base*: the mounted `open-health-ingest` Secret |
+| `OURA_SERVE_MODE` | *set by the base*: `remote` (Sync and capability toggles go to the Mac agent) |
+| `OURA_DISABLE_BLOOD` / `OURA_DISABLE_DNA` | *optional*: `1` removes the /blood or /dna page and its API |
 
 ## 2. Overlay
 
@@ -156,6 +158,13 @@ deploy/macos/install-agent.sh --uninstall
   run on the wall clock, so a Mac waking from sleep catches up straight away.
 - If you click Sync on a local `oura dashboard` while the agent is mid-sync, one of
   the two misses the ring and retries on its next run.
+- Between cycles the agent long-polls the server for commands. That's how the
+  dashboard's **Sync** button and **capability toggles** work in remote mode: the
+  server queues the click, the agent runs it against the ring (a Sync is sync → push),
+  and the page shows the agent's result. If the agent hasn't polled for 90 s, the
+  button shows "Mac offline" and clicks are refused rather than queued. Commands
+  share a lock with the scheduled cycle, so they never fight over Bluetooth. The
+  agent re-checks every feature request against its own allowlist.
 
 ## Checks
 
@@ -166,12 +175,17 @@ kubectl -n open-health logs deploy/open-health-dashboard
 kubectl -n open-health create job --from=cronjob/open-health-backup backup-now
 ```
 
-## Not yet in remote mode
+## Remote mode
 
-- **Sync / feature toggles / Live HR** buttons: the pod has no Bluetooth, so they
-  report an error. They move to the agent command queue in phase 5.
-- **`/api/ring-key`** is still mounted, but it can't do anything. No key file exists
-  on the PVC, so GET and POST both fail with "started without --key-file". Never
-  copy `oura.key` into the volume. Phase 5 (`--serve-mode remote`) removes the route.
-- **Blood / DNA**: the directories exist on the PVC. Files have to be copied in with
-  `kubectl cp`, and an upload endpoint is still to do.
+The pod runs `--serve-mode remote` (`OURA_SERVE_MODE`; the default `auto` picks it
+too, because the image has no Bluetooth and an ingest token is set):
+
+- **Sync** and **capability toggles** are queued for the Mac agent (above).
+- **Live heart rate** is hidden and `/api/live-hr` doesn't exist. It would need a
+  streaming relay through the agent (phase 6).
+- **`/api/ring-key`** doesn't exist, and the key tools are hidden. The key never
+  leaves the Mac, so never copy `oura.key` into the volume.
+- **Blood / DNA** pages read directories on the PVC; files have to be copied in with
+  `kubectl cp`. Not using them? Set `OURA_DISABLE_BLOOD=1` / `OURA_DISABLE_DNA=1`
+  to remove the pages, their APIs and their header links. With DNA off you can also
+  drop the `dna-scores` subPath mount.

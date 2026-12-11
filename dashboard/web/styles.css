@@ -191,6 +191,11 @@ body {
 .action.icon-only { padding: 7px; }
 .action.live-on { color: var(--accent); border-color: var(--hover-line); }
 .action.syncing { pointer-events: none; color: var(--muted); }
+/* links/panels the server turned off (/api/config): their own display rule would
+   otherwise beat the [hidden] attribute */
+.action[hidden], .panel[hidden] { display: none !important; }
+/* remote mode, Mac agent not polling: still clickable (it explains why) but dimmed */
+.action.agent-off { color: var(--faint); }
 .action.syncing .ic { animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .action.syncing .ic { animation: none; } }

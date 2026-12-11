@@ -29,6 +29,7 @@ use tokio::net::TcpListener;
 
 use oura_store::Store;
 
+use crate::commands::{CommandQueue, EnqueueError, Kind};
 use crate::ingest::{DeviceChunk, EventChunk, EventRow, ReadingChunk, ReadingRow};
 
 use oura_summary::{
@@ -397,6 +398,49 @@ struct AppState {
     /// `--allow-model-upload`: the Models panel may upload/delete/swap model files.
     /// Listing them (`GET /api/models`) is always available.
     model_uploads: bool,
+    /// Remote mode: the ring is on the Mac, so Sync and feature toggles are queued
+    /// for the agent (commands.rs) instead of run here. `None` in local mode.
+    remote: Option<Arc<CommandQueue>>,
+    /// Which optional pages are served.
+    pages: Pages,
+}
+
+/// How the dashboard reaches the ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum ServeMode {
+    /// Remote when an ingest token is set and this build has no Bluetooth (the
+    /// container image), else local.
+    Auto,
+    /// The ring is reachable from this machine: Sync, feature toggles and live heart
+    /// rate run here over Bluetooth.
+    Local,
+    /// The ring is on a Mac running `oura agent`: Sync and feature toggles are queued
+    /// for it; live heart rate and the ring-key tools are off (no key on the server).
+    Remote,
+}
+
+/// Optional pages (`--disable-blood`, `--disable-dna`). A disabled page's routes
+/// and API don't exist, and its header link is hidden.
+#[derive(Clone, Copy, Debug)]
+pub struct Pages {
+    pub blood: bool,
+    pub dna: bool,
+}
+
+/// Everything `oura dashboard` was started with.
+pub struct ServeOptions {
+    pub bind: IpAddr,
+    pub port: u16,
+    pub db: PathBuf,
+    pub tz: f64,
+    pub name: String,
+    pub key_file: Option<PathBuf>,
+    pub allowed_hosts: Vec<String>,
+    pub ingest_token: Option<String>,
+    pub model_uploads: bool,
+    pub mode: ServeMode,
+    pub pages: Pages,
+    pub seed: Demographics,
 }
 
 /// Server-side ingest state: the bearer token to check and the one writable store the
@@ -408,19 +452,21 @@ struct IngestConfig {
     store: Arc<Mutex<Store>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn serve(
-    bind: IpAddr,
-    port: u16,
-    db: PathBuf,
-    tz: f64,
-    name: String,
-    key_file: Option<PathBuf>,
-    allowed_hosts: Vec<String>,
-    ingest_token: Option<String>,
-    model_uploads: bool,
-    seed: Demographics,
-) -> Result<()> {
+pub async fn serve(opts: ServeOptions) -> Result<()> {
+    let ServeOptions {
+        bind,
+        port,
+        db,
+        tz,
+        name,
+        key_file,
+        allowed_hosts,
+        ingest_token,
+        model_uploads,
+        mode,
+        pages,
+        seed,
+    } = opts;
     // seed profile.json from the CLI demographics on first run; afterwards the
     // file is the editable source of truth.
     if !profile_path(&db).exists() {
@@ -443,6 +489,18 @@ pub async fn serve(
         }
         None => None,
     };
+    let remote = match mode {
+        ServeMode::Local => false,
+        ServeMode::Remote => true,
+        ServeMode::Auto => ingest.is_some() && !cfg!(feature = "ble"),
+    };
+    if remote && ingest.is_none() {
+        return Err(anyhow!(
+            "--serve-mode remote needs --ingest-token-file: the Mac agent authenticates \
+             with that token to pick up commands"
+        ));
+    }
+    let remote = remote.then(|| Arc::new(CommandQueue::new()));
     // Loopback Host values are always accepted, so the local UI keeps working
     // exactly as before; `--allowed-host` only *adds* names for a proxy/ingress.
     let mut hosts = vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")];
@@ -462,11 +520,16 @@ pub async fn serve(
         allowed_hosts: Arc::new(hosts),
         ingest,
         model_uploads,
+        remote,
+        pages,
     };
     let listener = TcpListener::bind((bind, port))
         .await
         .context("binding port")?;
     println!("open_oura dashboard running — open http://{bind}:{port} in your browser");
+    if state.remote.is_some() {
+        println!("remote mode: Sync and feature toggles are run by `oura agent` on your Mac");
+    }
     axum::serve(listener, router(state))
         .await
         .context("serving dashboard")?;
@@ -493,14 +556,6 @@ fn router(state: AppState) -> Router {
         .route("/index.html", file!("index.html", INDEX_HTML, HTML))
         .route("/styles.css", file!("styles.css", STYLES_CSS, CSS))
         .route("/app.js", file!("app.js", APP_JS, JS))
-        .route("/dna", file!("dna.html", DNA_HTML, HTML))
-        .route("/dna.html", file!("dna.html", DNA_HTML, HTML))
-        .route("/dna.js", file!("dna.js", DNA_JS, JS))
-        .route("/dna.css", file!("dna.css", DNA_CSS, CSS))
-        .route("/blood", file!("blood.html", BLOOD_HTML, HTML))
-        .route("/blood.html", file!("blood.html", BLOOD_HTML, HTML))
-        .route("/blood.js", file!("blood.js", BLOOD_JS, JS))
-        .route("/blood.css", file!("blood.css", BLOOD_CSS, CSS))
         .route("/icons/{*path}", get(icons))
         // Liveness/readiness probe: cheap, never touches the DB or the models, and
         // (via `guard`) answers without a valid Host so a kubelet probe using the
@@ -509,23 +564,13 @@ fn router(state: AppState) -> Router {
             "/healthz",
             get(|| async { resp(StatusCode::OK, "text/plain; charset=utf-8", b"ok".to_vec()) }),
         )
-        .route("/api/blood/report", get(api_blood_report))
-        .route("/api/blood/import-dir", post(api_blood_import_dir))
-        .route("/api/blood/import", post(api_blood_import))
-        .route("/api/dna/files", get(api_dna_files))
-        .route("/api/dna/report", get(api_dna_report))
-        .route("/api/dna/fetch", post(api_dna_fetch))
-        .route("/api/dna/lookup", get(api_dna_lookup))
+        .route("/api/config", get(api_config))
         .route("/api/summary", get(api_summary))
         .route("/api/hourly-hr", get(api_hourly_hr))
         .route("/api/research-export", get(api_research_export))
         .route("/api/research-marker", post(api_research_marker))
         .route("/api/profile", get(api_get_profile).post(api_post_profile))
         .route("/api/bedtime", post(api_bedtime))
-        .route("/api/ring-key", get(api_get_ring_key).post(api_post_ring_key))
-        .route("/api/sync", post(api_sync))
-        .route("/api/live-hr", post(api_live_hr))
-        .route("/api/feature", post(api_feature))
         .route("/api/models", get(api_models))
         .route("/api/models/assign", post(api_models_assign))
         // uploads stream to disk with their own size cap (models::MAX_UPLOAD_BYTES)
@@ -535,6 +580,44 @@ fn router(state: AppState) -> Router {
                 .delete(api_models_delete)
                 .layer(DefaultBodyLimit::disable()),
         );
+    if state.pages.dna {
+        app = app
+            .route("/dna", file!("dna.html", DNA_HTML, HTML))
+            .route("/dna.html", file!("dna.html", DNA_HTML, HTML))
+            .route("/dna.js", file!("dna.js", DNA_JS, JS))
+            .route("/dna.css", file!("dna.css", DNA_CSS, CSS))
+            .route("/api/dna/files", get(api_dna_files))
+            .route("/api/dna/report", get(api_dna_report))
+            .route("/api/dna/fetch", post(api_dna_fetch))
+            .route("/api/dna/lookup", get(api_dna_lookup));
+    }
+    if state.pages.blood {
+        app = app
+            .route("/blood", file!("blood.html", BLOOD_HTML, HTML))
+            .route("/blood.html", file!("blood.html", BLOOD_HTML, HTML))
+            .route("/blood.js", file!("blood.js", BLOOD_JS, JS))
+            .route("/blood.css", file!("blood.css", BLOOD_CSS, CSS))
+            .route("/api/blood/report", get(api_blood_report))
+            .route("/api/blood/import-dir", post(api_blood_import_dir))
+            .route("/api/blood/import", post(api_blood_import));
+    }
+    // The ring: driven over Bluetooth from here (local), or through the Mac agent's
+    // command queue (remote). Remote has no live heart rate (it would need a streaming
+    // relay) and no ring-key tools (the key never leaves the Mac).
+    if state.remote.is_some() {
+        app = app
+            .route("/api/sync", post(api_sync_remote))
+            .route("/api/feature", post(api_feature_remote))
+            .route("/api/commands/{id}", get(api_command_status))
+            .route("/api/agent/commands", get(api_agent_next))
+            .route("/api/agent/commands/{id}/result", post(api_agent_result));
+    } else {
+        app = app
+            .route("/api/ring-key", get(api_get_ring_key).post(api_post_ring_key))
+            .route("/api/sync", post(api_sync))
+            .route("/api/live-hr", post(api_live_hr))
+            .route("/api/feature", post(api_feature));
+    }
     // Remote ingest routes exist only when a token is configured. They carry whole
     // event/reading chunks, so they get a generous body limit (the rest of the app
     // keeps axum's small default). `guard` authenticates them by bearer token.
@@ -563,7 +646,7 @@ async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response
     // Machine-to-machine ingest: authenticated by a constant-time bearer-token check,
     // not the browser Host/CSRF guards (an agent isn't a browser and sets no Host of
     // ours). Routes only exist when ingest is configured; this is defence in depth.
-    if path.starts_with("/api/ingest/") {
+    if path.starts_with("/api/ingest/") || path.starts_with("/api/agent/") {
         let Some(ingest) = st.ingest.as_ref() else {
             return resp(StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec());
         };
@@ -607,7 +690,7 @@ async fn guard(State(st): State<AppState>, req: Request, next: Next) -> Response
             | ("POST", "/api/models/file")
             | ("DELETE", "/api/models/file")
             | ("POST", "/api/models/assign")
-    );
+    ) || (req.method() == "GET" && path.starts_with("/api/commands/"));
     if needs_csrf && !csrf_ok {
         return resp(StatusCode::FORBIDDEN, "text/plain", b"forbidden".to_vec());
     }
@@ -1151,6 +1234,123 @@ async fn api_sync(State(st): State<AppState>) -> Response {
     }
 }
 
+// ── what this server offers (the page adapts to it) ───────────────────────────
+
+/// Mode, optional pages and, in remote mode, whether the Mac agent is polling. The
+/// page hides what this server can't do (live heart rate and ring-key tools in
+/// remote mode; disabled pages) and labels the Sync button accordingly.
+async fn api_config(State(st): State<AppState>) -> Response {
+    let remote = st.remote.as_ref();
+    json_resp(&json!({
+        "mode": if remote.is_some() { "remote" } else { "local" },
+        "pages": { "blood": st.pages.blood, "dna": st.pages.dna },
+        "live_hr": remote.is_none(),
+        "ring_key": remote.is_none(),
+        "agent": remote.map(|q| q.agent_status()),
+    }))
+}
+
+// ── remote mode: commands for the Mac agent — see commands.rs ─────────────────
+
+fn enqueue_resp(st: &AppState, kind: Kind) -> Response {
+    let Some(q) = st.remote.as_ref() else {
+        return resp(StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec());
+    };
+    match q.enqueue(kind) {
+        Ok(id) => json_resp(&json!({ "ok": true, "queued": true, "id": id })),
+        Err(EnqueueError::AgentOffline(seen)) => {
+            let when = match seen {
+                Some(s) if s < 120 => format!(" (last seen {s} s ago)"),
+                Some(s) if s < 2 * 3600 => format!(" (last seen {} min ago)", s / 60),
+                Some(s) => format!(" (last seen {} h ago)", s / 3600),
+                None => " (it hasn't connected since the server started)".into(),
+            };
+            json_resp(&json!({
+                "ok": false,
+                "agent_offline": true,
+                "message": format!("Your Mac agent is offline{when}. Wake the Mac, or check `oura agent` is running."),
+            }))
+        }
+        Err(EnqueueError::TooMany) => json_resp(&json!({
+            "ok": false,
+            "message": "Too many commands are waiting for your Mac agent; try again shortly.",
+        })),
+    }
+}
+
+async fn api_sync_remote(State(st): State<AppState>) -> Response {
+    enqueue_resp(&st, Kind::Sync)
+}
+
+async fn api_feature_remote(State(st): State<AppState>, body: String) -> Response {
+    let req = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
+    let feature = req["feature"].as_str().unwrap_or("").to_string();
+    let mode = req["mode"].as_str().unwrap_or("").to_string();
+    if let Err(e) = crate::sync_runner::check_feature(&feature, &mode) {
+        return json_resp(&json!({ "ok": false, "message": e.to_string() }));
+    }
+    enqueue_resp(&st, Kind::Feature { feature, mode })
+}
+
+/// The browser polls this after queueing a command.
+async fn api_command_status(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match st.remote.as_ref().and_then(|q| q.status(&id)) {
+        Some(v) => json_resp(&v),
+        None => resp(
+            StatusCode::NOT_FOUND,
+            "application/json",
+            br#"{"state":"unknown","ok":false,"message":"That command expired."}"#.to_vec(),
+        ),
+    }
+}
+
+/// The agent's long-poll: `GET /api/agent/commands?wait=25` → 200 with a command,
+/// or 204 when none arrived in time. Bearer-authenticated by `guard`.
+async fn api_agent_next(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
+    let Some(queue) = st.remote.as_ref() else {
+        return resp(StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec());
+    };
+    let wait = query_param(&q.unwrap_or_default(), "wait")
+        .and_then(|w| w.parse::<u64>().ok())
+        .map_or(crate::commands::MAX_WAIT, std::time::Duration::from_secs);
+    match queue.next(wait).await {
+        Some((id, cmd)) => {
+            tracing::info!(%id, command = %cmd, "agent picked up a command");
+            json_resp(&cmd)
+        }
+        None => resp(StatusCode::NO_CONTENT, "text/plain", Vec::new()),
+    }
+}
+
+/// The agent reports a command's outcome: `{ok, message}`.
+async fn api_agent_result(
+    State(st): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: String,
+) -> Response {
+    let Some(queue) = st.remote.as_ref() else {
+        return resp(StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec());
+    };
+    let req = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
+    let ok = req["ok"].as_bool().unwrap_or(false);
+    let message = req["message"].as_str().unwrap_or("").chars().take(500).collect();
+    match queue.complete(&id, ok, message) {
+        Some(kind) => {
+            tracing::info!(%id, ok, "agent finished a command");
+            // The agent recorded the new mode in the Mac's feature_modes.json; mirror
+            // it here so this server's page shows it before the next sync's events.
+            if let (true, Kind::Feature { feature, mode }) = (ok, kind) {
+                write_feature_mode(&st.db, &feature, if mode == "off" { 0 } else { 1 });
+            }
+            json_resp(&json!({ "ok": true }))
+        }
+        None => resp(StatusCode::NOT_FOUND, "text/plain", b"unknown command".to_vec()),
+    }
+}
+
 // ── model management (Models panel) — see models.rs ───────────────────────────
 
 fn model_error(e: crate::models::ModelError) -> Response {
@@ -1273,7 +1473,7 @@ async fn api_feature(State(st): State<AppState>, body: String) -> Response {
     let mode = req["mode"].as_str().unwrap_or("").to_string();
     let (db, name, key_file) = (st.db.clone(), st.name.clone(), st.key_file.clone());
     match tokio::task::spawn_blocking(move || {
-        run_feature(&db, &name, key_file.as_deref(), &feature, &mode)
+        crate::sync_runner::run_feature(&db, &name, key_file.as_deref(), &feature, &mode)
     })
     .await
     {
@@ -1417,91 +1617,6 @@ async fn send_line(
 fn parse_beat_line(line: &str) -> Option<(u16, u16)> {
     let (bpm, ibi) = line.trim().strip_suffix(" ms)")?.split_once(" bpm (IBI ")?;
     Some((bpm.parse().ok()?, ibi.parse().ok()?))
-}
-
-/// Toggle an on-ring feature via our `feature-mode` subcommand (BLE, auth-gated).
-/// `feature` is whitelisted; `mode` is off|automatic. Writing a feature mode REQUIRES
-/// the auth key, so we fail early (with a clear message) if the dashboard was launched
-/// without `--key-file`. Scan misses retry; the ring's "already in that mode" rejection
-/// (result `0x20`) is reported as a no-op success rather than an error.
-fn run_feature(
-    db: &Path,
-    name: &str,
-    key_file: Option<&Path>,
-    feature: &str,
-    mode: &str,
-) -> Result<String> {
-    const FEATS: &[&str] = &[
-        "daytime_hr",
-        "spo2",
-        "exercise_hr",
-        "real_steps",
-        "cva_ppg",
-        "ambient",
-        "resting_hr",
-    ];
-    if !FEATS.contains(&feature) {
-        return Err(anyhow!("unknown feature"));
-    }
-    if mode != "off" && mode != "automatic" {
-        return Err(anyhow!("invalid mode"));
-    }
-    let key_file = key_file.ok_or_else(|| {
-        anyhow!("can't change ring features: the dashboard was started without --key-file (auth key needed to write feature modes)")
-    })?;
-    let exe = std::env::current_exe().context("locating oura binary")?;
-    let on = if mode == "off" { "off" } else { "on" };
-    let mut last = String::from("toggle failed");
-    for attempt in 0..3 {
-        let mut c = Command::new(&exe);
-        c.arg("--db")
-            .arg(db)
-            .arg("--name")
-            .arg(name)
-            .arg("--scan-timeout")
-            .arg("40")
-            .arg("--key-file")
-            .arg(key_file)
-            .arg("feature-mode")
-            .arg(feature)
-            .arg("--mode")
-            .arg(mode);
-        let out = c.output().context("running `oura feature-mode`")?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        // 0 = off, 1 = automatic — keep feature_modes.json in step with the toggle so
-        // the dashboard shows the new state on the next reload, not only after a sync.
-        let mode_int = if mode == "off" { 0 } else { 1 };
-        if stdout.contains("SUCCESS") {
-            write_feature_mode(db, feature, mode_int);
-            return Ok(format!("{feature} turned {on}"));
-        }
-        if stdout.contains("result 0x20") {
-            // ring refuses to set a mode it's already in → it's already in that state
-            write_feature_mode(db, feature, mode_int);
-            return Ok(format!("{feature} is already {on} (no change needed)"));
-        }
-        last = stdout
-            .lines()
-            .chain(stderr.lines())
-            .rfind(|l| !l.trim().is_empty())
-            .unwrap_or("toggle failed")
-            .trim()
-            .to_string();
-        let transient = {
-            let l = last.to_lowercase();
-            l.contains("no matching")
-                || l.contains("not found")
-                || l.contains("no device")
-                || l.contains("timed out")
-                || l.contains("timeout")
-        };
-        if !transient || attempt == 2 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(2));
-    }
-    Err(anyhow!("{last}"))
 }
 
 #[cfg(test)]

@@ -42,6 +42,11 @@ spec:
             # ring data from the Mac. The Secret comes from the overlay.
             - name: OURA_INGEST_TOKEN_FILE
               value: /var/run/secrets/open-health/ingest/token
+            # The ring is on the Mac: Sync and capability toggles are queued for
+            # `oura agent`; live HR and the ring-key tools are off. (`auto` would pick
+            # this too; spelled out so the pod's behavior doesn't depend on the build.)
+            - name: OURA_SERVE_MODE
+              value: remote
           ports:
             - name: http
               containerPort: 8090

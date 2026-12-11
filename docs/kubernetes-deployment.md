@@ -1,8 +1,8 @@
 # Design: dashboard on Kubernetes, ring sync on the Mac
 
-Status: **phases 1–4 implemented** (server hardening, ingest + `oura push`, image +
+Status: **phases 1–5 implemented** (server hardening, ingest + `oura push`, image +
 manifests, `oura agent` + LaunchAgent; runbook:
-[`deploy/k8s/README.md`](../deploy/k8s/README.md)). Phases 5–6 are still proposals. None of it changes how the local `oura dashboard` works.
+[`deploy/k8s/README.md`](../deploy/k8s/README.md)). Phase 6 is still a proposal. None of it changes how the local `oura dashboard` works.
 
 ## Goal
 
@@ -266,8 +266,27 @@ Both read from local directories (`OURA_BLOOD_FILES`, `OURA_DNA_FILES`), and
      binary started by launchd can get its own Bluetooth grant.
    - The wait between cycles runs on the wall clock, so it survives the Mac sleeping.
    - The command long-poll is left for phase 5.
-5. **Command queue** for Sync and feature toggles, plus the `app.js` changes.
-6. (Later) live HR relay, blood/DNA uploads.
+5. ✅ **Command queue** for Sync and feature toggles, plus the `app.js` changes.
+   Implementation notes:
+   - `--serve-mode auto|local|remote` (`$OURA_SERVE_MODE`). `auto`, the default,
+     picks remote when an ingest token is set and the build has no Bluetooth (the
+     image). Remote needs the ingest token: the agent's `/api/agent/*` calls use it.
+   - The queue (`commands.rs`) is in memory in the single pod. A double click reuses
+     the waiting command. Commands that wait 5 min, or run 25 min without a result,
+     fail. A waiting command fails at once if the agent goes offline.
+   - The agent counts as online if it polled in the last 90 s or is running a
+     command. Offline clicks are refused (the button says "Mac offline") rather than
+     queued for later.
+   - `oura agent` long-polls (25 s) beside its schedule, sharing one Bluetooth lock
+     with it. It re-checks feature requests against `sync_runner::FEATURES`. A
+     successful toggle is mirrored into the server's `feature_modes.json`.
+   - `GET /api/config` tells the page the mode, the optional pages and the agent's
+     state. Remote mode hides live HR and the ring-key tools (those routes don't
+     exist there).
+   - `--disable-blood` / `--disable-dna` (`$OURA_DISABLE_BLOOD`, `$OURA_DISABLE_DNA`)
+     remove those pages, their APIs and their header links in either mode.
+6. (Later) live HR relay, blood/DNA uploads (the models upload endpoint is a
+   template for these).
 
 ## Open questions
 

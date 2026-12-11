@@ -18,6 +18,7 @@ use oura_store::storage::Store;
 #[cfg(feature = "torch")]
 mod activity_model;
 mod blood;
+mod commands;
 mod dashboard;
 mod dna;
 mod ingest;
@@ -328,6 +329,27 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         allow_model_upload: bool,
+        /// Where the ring is. `local`: this machine drives it over Bluetooth. `remote`:
+        /// a Mac running `oura agent` does, so Sync and feature toggles are queued for
+        /// it, and live heart rate and the ring-key tools are off (needs
+        /// --ingest-token-file). `auto` picks remote when an ingest token is set and
+        /// this build has no Bluetooth (the container image). Also `$OURA_SERVE_MODE`.
+        #[arg(long, value_enum, default_value = "auto", env = "OURA_SERVE_MODE")]
+        serve_mode: dashboard::ServeMode,
+        /// Don't serve the /blood page or its API. Also `$OURA_DISABLE_BLOOD=1`.
+        #[arg(
+            long,
+            env = "OURA_DISABLE_BLOOD",
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        disable_blood: bool,
+        /// Don't serve the /dna page or its API. Also `$OURA_DISABLE_DNA=1`.
+        #[arg(
+            long,
+            env = "OURA_DISABLE_DNA",
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        disable_dna: bool,
     },
     /// Push new local rows to a remote dashboard server's ingest API. Reads the local
     /// DB read-only and sends everything past the server's watermark (idempotent). No
@@ -641,6 +663,9 @@ async fn main() -> Result<()> {
             blood_files,
             ingest_token_file,
             allow_model_upload,
+            serve_mode,
+            disable_blood,
+            disable_dna,
         } => {
             let seed = dashboard::Demographics {
                 sex: sex.chars().next().unwrap_or('M').to_ascii_uppercase(),
@@ -659,18 +684,23 @@ async fn main() -> Result<()> {
                 })?),
                 None => None,
             };
-            dashboard::serve(
-                *bind,
-                *port,
-                cli.db.clone(),
-                *tz_offset,
-                cli.name.clone(),
-                cli.key_file.clone(),
-                allowed_host.clone(),
+            dashboard::serve(dashboard::ServeOptions {
+                bind: *bind,
+                port: *port,
+                db: cli.db.clone(),
+                tz: *tz_offset,
+                name: cli.name.clone(),
+                key_file: cli.key_file.clone(),
+                allowed_hosts: allowed_host.clone(),
                 ingest_token,
-                *allow_model_upload,
+                model_uploads: *allow_model_upload,
+                mode: *serve_mode,
+                pages: dashboard::Pages {
+                    blood: !*disable_blood,
+                    dna: !*disable_dna,
+                },
                 seed,
-            )
+            })
             .await
         }
         Command::Push {

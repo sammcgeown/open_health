@@ -16,6 +16,18 @@ oura dashboard --tz-offset 1 --age 30 --sex M --height 1.78 --weight 75
 
 Default port `8090`; loopback-only.
 
+Optional flags:
+
+- `--disable-blood`, `--disable-dna` (or `OURA_DISABLE_BLOOD=1`, `OURA_DISABLE_DNA=1`):
+  don't serve the /blood or /dna page. Their routes and APIs aren't registered, and the
+  header links are hidden.
+- `--serve-mode local|remote|auto` (or `OURA_SERVE_MODE`). `local` drives the ring
+  from this machine. `remote` is for a server: the ring is on a Mac running
+  `oura agent`, so Sync and capability toggles are queued for it, and live heart rate
+  and the ring-key tools are off. `auto` (the default) picks remote only when an
+  ingest token is set and the build has no Bluetooth. See
+  [`deploy/k8s/README.md`](../deploy/k8s/README.md).
+
 ## Enable Oura's models on desktop
 
 Without the private model files the dashboard still works — each night falls back to
@@ -33,9 +45,9 @@ so. To stage with Oura's own validated model instead:
      sleepstaging_2_6_0_classifier.bin   # required — the NSSA stager loads both
    ```
 
-   and, for the other panels, `cva_2_1_0.pt`, `daily_medians_1_1_0.pt`,
-   `sleepnet_bdi_0_4_0.pt`, `automatic_activity_detection_3_1_11.pt`,
-   `illness_detection_0_5_1.pt`. `notes/models/` is gitignored. Any other layout:
+   and, for the other panels, `cva_1_3_0.pt`, `daily_medians_1_1_0.pt`,
+   `sleepnet_bdi_0_4_0.pt`, `automatic_activity_detection_3_1_12.pt`,
+   `steps_motion_decoder_2_0_0.pt`, `illness_detection_0_5_1.pt`. `notes/models/` is gitignored. Any other layout:
    `export OURA_MODELS_DIR=/absolute/path/to/models` (a sibling
    `../open_oura/notes/models/` is detected automatically).
 

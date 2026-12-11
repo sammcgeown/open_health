@@ -42,8 +42,7 @@ pub fn run_sync(
         c.arg("sync");
         let out = output_with_timeout(c, timeout)?;
         if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            return Ok(stdout.lines().last().unwrap_or("synced").trim().to_string());
+            return Ok(summary_line(&String::from_utf8_lossy(&out.stdout)));
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
         last = stderr
@@ -67,6 +66,24 @@ pub fn run_sync(
         std::thread::sleep(Duration::from_secs(2));
     }
     Err(anyhow!("{last}"))
+}
+
+/// The useful line of `oura sync` output: its own `Done: N events received, …`
+/// summary, else the last line that isn't a log record (the Bluetooth stack logs
+/// after the summary, e.g. "Event receiver died, breaking out of …").
+fn summary_line(stdout: &str) -> String {
+    let is_log = |l: &str| {
+        l.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && [" TRACE ", " DEBUG ", " INFO ", " WARN ", " ERROR "]
+                .iter()
+                .any(|lvl| l.contains(lvl))
+    };
+    let lines = || stdout.lines().rev().map(str::trim);
+    lines()
+        .find_map(|l| l.strip_prefix("Done:").map(str::trim))
+        .or_else(|| lines().find(|l| !l.is_empty() && !is_log(l)))
+        .unwrap_or("synced")
+        .to_string()
 }
 
 /// `Command::output`, but the child is killed after `timeout`. Output is collected
@@ -112,6 +129,100 @@ fn output_with_timeout(mut c: Command, timeout: Duration) -> Result<std::process
     })
 }
 
+/// The ring features the dashboard may toggle. Checked by the dashboard before it
+/// queues a remote command, and again by the agent before it touches the ring.
+pub const FEATURES: &[&str] = &[
+    "daytime_hr",
+    "spo2",
+    "exercise_hr",
+    "real_steps",
+    "cva_ppg",
+    "ambient",
+    "resting_hr",
+];
+
+/// `feature` must be whitelisted and `mode` off|automatic.
+pub fn check_feature(feature: &str, mode: &str) -> Result<()> {
+    if !FEATURES.contains(&feature) {
+        return Err(anyhow!("unknown feature"));
+    }
+    if mode != "off" && mode != "automatic" {
+        return Err(anyhow!("invalid mode"));
+    }
+    Ok(())
+}
+
+/// Toggle an on-ring feature via our `feature-mode` subcommand (BLE, auth-gated).
+/// `feature` is whitelisted; `mode` is off|automatic. Writing a feature mode REQUIRES
+/// the auth key, so we fail early (with a clear message) if the dashboard was launched
+/// without `--key-file`. Scan misses retry; the ring's "already in that mode" rejection
+/// (result `0x20`) is reported as a no-op success rather than an error.
+pub fn run_feature(
+    db: &Path,
+    name: &str,
+    key_file: Option<&Path>,
+    feature: &str,
+    mode: &str,
+) -> Result<String> {
+    check_feature(feature, mode)?;
+    let key_file = key_file.ok_or_else(|| {
+        anyhow!("can't change ring features: the dashboard was started without --key-file (auth key needed to write feature modes)")
+    })?;
+    let exe = std::env::current_exe().context("locating oura binary")?;
+    let on = if mode == "off" { "off" } else { "on" };
+    let mut last = String::from("toggle failed");
+    for attempt in 0..3 {
+        let mut c = Command::new(&exe);
+        c.arg("--db")
+            .arg(db)
+            .arg("--name")
+            .arg(name)
+            .arg("--scan-timeout")
+            .arg("40")
+            .arg("--key-file")
+            .arg(key_file)
+            .arg("feature-mode")
+            .arg(feature)
+            .arg("--mode")
+            .arg(mode);
+        let out = c.output().context("running `oura feature-mode`")?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // 0 = off, 1 = automatic — keep feature_modes.json in step with the toggle so
+        // the dashboard shows the new state on the next reload, not only after a sync.
+        let mode_int = if mode == "off" { 0 } else { 1 };
+        if stdout.contains("SUCCESS") {
+            oura_summary::write_feature_mode(db, feature, mode_int);
+            return Ok(format!("{feature} turned {on}"));
+        }
+        if stdout.contains("result 0x20") {
+            // ring refuses to set a mode it's already in → it's already in that state
+            oura_summary::write_feature_mode(db, feature, mode_int);
+            return Ok(format!("{feature} is already {on} (no change needed)"));
+        }
+        last = stdout
+            .lines()
+            .chain(stderr.lines())
+            .rfind(|l| !l.trim().is_empty())
+            .unwrap_or("toggle failed")
+            .trim()
+            .to_string();
+        let transient = {
+            let l = last.to_lowercase();
+            l.contains("no matching")
+                || l.contains("not found")
+                || l.contains("no device")
+                || l.contains("timed out")
+                || l.contains("timeout")
+        };
+        if !transient || attempt == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    Err(anyhow!("{last}"))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -134,5 +245,21 @@ mod tests {
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout), "out\n");
         assert_eq!(String::from_utf8_lossy(&out.stderr), "err\n");
+    }
+
+    #[test]
+    fn sync_summary_skips_trailing_log_lines() {
+        let out = "Syncing events for X from cursor 1 ...\n\
+                   Done: 120 events received, 118 new rows, next cursor 9.\n\
+                   2026-12-08T11:26:06.248278Z  INFO Event receiver died, breaking out.\n";
+        assert_eq!(
+            summary_line(out),
+            "120 events received, 118 new rows, next cursor 9."
+        );
+        assert_eq!(
+            summary_line("hello\n2026-12-08T11:26:06Z  WARN x\n"),
+            "hello"
+        );
+        assert_eq!(summary_line(""), "synced");
     }
 }

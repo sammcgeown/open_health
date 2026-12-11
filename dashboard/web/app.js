@@ -43,6 +43,56 @@ function getDash(url) {
   return fetch(url, { headers: { ...DASH_HEADERS } });
 }
 
+// ── what this server offers (GET /api/config) ──────────────────────────────
+// mode "local": this machine drives the ring. mode "remote": the dashboard runs on a
+// server and a Mac running `oura agent` drives the ring, so Sync and capability
+// toggles become queued commands, and live HR + ring-key tools are off.
+let SERVER = { mode: "local", pages: { blood: true, dna: true }, live_hr: true, ring_key: true, agent: null };
+const isRemote = () => SERVER.mode === "remote";
+
+async function loadConfig() {
+  try {
+    const r = await getDash("/api/config");
+    if (r.ok) SERVER = { ...SERVER, ...(await r.json()) };
+  } catch { /* older server: keep the local defaults */ }
+  applyConfig();
+}
+
+function applyConfig() {
+  const show = (id, on) => { const n = $(id); if (n) n.hidden = !on; };
+  show("dna-link", SERVER.pages.dna);
+  show("blood-link", SERVER.pages.blood);
+  show("live-panel", SERVER.live_hr);
+  const btn = $("sync-btn");
+  if (!isRemote() || btn.classList.contains("syncing")) return;
+  const a = SERVER.agent || {};
+  btn.classList.toggle("agent-off", !a.online);
+  btn.title = a.online
+    ? "Ask your Mac to sync the ring over Bluetooth"
+    : `Your Mac agent is offline${a.last_seen_s != null ? ` (last seen ${ago(a.last_seen_s)})` : ""}`;
+}
+const ago = (s) => (s < 120 ? `${s} s ago` : s < 7200 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`);
+
+// A queued command ({queued, id}) resolves when the Mac agent reports back; poll it.
+// Any other reply (local mode, or an error) is already the answer.
+async function awaitCommand(j, onState) {
+  if (!j || !j.queued) return j;
+  const until = Date.now() + 30 * 60 * 1000; // the agent kills a sync at 15 min
+  while (Date.now() < until) {
+    await new Promise((res) => setTimeout(res, 2000));
+    let s;
+    try {
+      const r = await getDash(`/api/commands/${encodeURIComponent(j.id)}`);
+      s = await r.json();
+    } catch {
+      continue; // transient: keep polling
+    }
+    if (s.state === "done" || s.state === "unknown") return s;
+    if (onState) onState(s.state);
+  }
+  return { ok: false, message: "Your Mac agent didn't report back." };
+}
+
 // Smooth curve THROUGH the points using a monotone cubic Hermite spline
 // (Fritsch–Carlson). Monotone = the curve never overshoots past a data point, so it
 // won't invent peaks/valleys the data doesn't have — the right call for real metrics.
@@ -1481,8 +1531,11 @@ async function doFeature(feature, name, currentOn, row) {
   row.classList.add("busy");
   row.classList.toggle("on", turnOn); // optimistic
   try {
-    const j = await (await postDash("/api/feature", { feature, mode: turnOn ? "automatic" : "off" })).json();
-    if (j.ok) {
+    const j = await awaitCommand(await (await postDash("/api/feature", { feature, mode: turnOn ? "automatic" : "off" })).json());
+    if (!j.ok && j.agent_offline) {
+      toast(j.message, "error");
+      row.classList.toggle("on", currentOn); // revert
+    } else if (j.ok) {
       toast(`${name} turned ${turnOn ? "on" : "off"}. Wear the ring; data appears on the next sync.`, "ok");
       load(); // refresh dev.measuring so a second tap toggles from the real state
     } else {
@@ -1665,19 +1718,21 @@ function renderDevice(d) {
     kvItem("Events", `${rawTotal.toLocaleString()} raw · ${decodedTotal.toLocaleString()} decoded`);
   ab.append(kv);
 
-  // local auth key portability
-  ab.append(el("p", "subhead", "Ring auth key"));
-  const keyTools = el("div", "key-tools");
-  const exportBtn = el("button", "btn-text key-btn", "Export / QR");
-  exportBtn.type = "button";
-  exportBtn.title = "Show copy, download, and QR options for the local ring auth key.";
-  exportBtn.addEventListener("click", exportRingKey);
-  const importBtn = el("button", "btn-text key-btn", "Import / scan");
-  importBtn.type = "button";
-  importBtn.title = "Paste, upload, or scan a ring auth key.";
-  importBtn.addEventListener("click", openImportKeyDialog);
-  keyTools.append(exportBtn, importBtn);
-  ab.append(keyTools);
+  // local auth key portability (not on a remote server: the key stays on the Mac)
+  if (SERVER.ring_key) {
+    ab.append(el("p", "subhead", "Ring auth key"));
+    const keyTools = el("div", "key-tools");
+    const exportBtn = el("button", "btn-text key-btn", "Export / QR");
+    exportBtn.type = "button";
+    exportBtn.title = "Show copy, download, and QR options for the local ring auth key.";
+    exportBtn.addEventListener("click", exportRingKey);
+    const importBtn = el("button", "btn-text key-btn", "Import / scan");
+    importBtn.type = "button";
+    importBtn.title = "Paste, upload, or scan a ring auth key.";
+    importBtn.addEventListener("click", openImportKeyDialog);
+    keyTools.append(exportBtn, importBtn);
+    ab.append(keyTools);
+  }
 
   // capability toggles
   ab.append(el("p", "subhead", "Capabilities · tap to toggle"));
@@ -1692,7 +1747,7 @@ function renderDevice(d) {
     row.append(ic, nm, sw);
     if (m.feature) {
       row.classList.add("interactive");
-      row.title = `Tap to turn ${m.on ? "off" : "on"} (connects to the ring)`;
+      row.title = `Tap to turn ${m.on ? "off" : "on"} (${isRemote() ? "your Mac connects to the ring" : "connects to the ring"})`;
       row.addEventListener("click", () => doFeature(m.feature, m.name, m.on, row));
     }
     caps.append(row);
@@ -2078,8 +2133,12 @@ function syncHint(msg) {
   msg = msg || "";
   if (/no matching|not found|no device|no ring/i.test(msg))
     return "Couldn't find your ring. Take it off the charger, keep it nearby, and try again.";
+  if (isRemote() && /401|ingest token/i.test(msg))
+    return "Your Mac agent's token was refused by this server. Check --token-file / --token-keychain.";
   if (/key|auth|unauthor/i.test(msg))
-    return "The ring needs its auth key. Start the dashboard with --key-file.";
+    return isRemote()
+      ? "Your Mac agent needs the ring's auth key: keep oura.key next to its database, or pass --key-file."
+      : "The ring needs its auth key. Start the dashboard with --key-file.";
   if (/timed out|timeout/i.test(msg))
     return "Bluetooth timed out. Make sure the ring is awake and close, then retry.";
   return "Sync failed: " + msg;
@@ -2089,11 +2148,16 @@ async function doSync() {
   const btn = $("sync-btn");
   if (btn.classList.contains("syncing")) return;
   btn.classList.add("syncing");
-  $("sync-label").textContent = "Syncing";
-  btn.title = "Connecting to the ring over Bluetooth…";
+  $("sync-label").textContent = isRemote() ? "Asking Mac" : "Syncing";
+  btn.title = isRemote() ? "Your Mac is syncing the ring…" : "Connecting to the ring over Bluetooth…";
   try {
-    const j = await (await postDash("/api/sync")).json();
-    if (j.ok) {
+    const j = await awaitCommand(await (await postDash("/api/sync")).json(), (state) => {
+      $("sync-label").textContent = state === "pending" ? "Asking Mac" : "Syncing";
+    });
+    if (!j.ok && j.agent_offline) {
+      $("sync-label").textContent = "Mac offline";
+      toast(j.message, "error");
+    } else if (j.ok) {
       $("sync-label").textContent = "Synced";
       toast(j.message && !/^synced$/i.test(j.message) ? j.message : "Ring synced.", "ok");
       await load();
@@ -2106,7 +2170,11 @@ async function doSync() {
     toast("Couldn't reach the local dashboard server.", "error");
   }
   btn.classList.remove("syncing");
-  setTimeout(() => { $("sync-label").textContent = "Sync"; btn.title = "Sync the ring over Bluetooth"; }, 3000);
+  setTimeout(() => {
+    $("sync-label").textContent = "Sync";
+    btn.title = "Sync the ring over Bluetooth";
+    if (isRemote()) loadConfig(); // refresh the agent's online state + title
+  }, 3000);
 }
 
 // ── live heart rate ─────────────────────────────────────────
@@ -2378,7 +2446,9 @@ $("live-btn").addEventListener("click", toggleLive);
 $("profile-btn").addEventListener("click", openProfile);
 $("profile-form").addEventListener("submit", saveProfile);
 $("profile-cancel").addEventListener("click", () => $("profile-dialog").close());
-load();
+loadConfig().finally(load);
+// remote: keep the Sync button's "Mac agent offline" state current
+setInterval(() => { if (isRemote() && !document.hidden) loadConfig(); }, 60000);
 
 // ── research export: raw CSVs for a window, built by oura-summary::research_export ──
 (function researchExport() {
