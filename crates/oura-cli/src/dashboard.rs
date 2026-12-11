@@ -207,6 +207,10 @@ impl ModelRunner for PythonRunner {
             demo.weight_kg.to_string(),
             "--ring".into(),
             demo.ring_size.to_string(),
+            // one estimate per local day too, for the vascular-age history chart
+            "--daily".into(),
+            "--tz".into(),
+            tz.to_string(),
         ];
         let act_args = vec![
             db.display().to_string(),

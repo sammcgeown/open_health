@@ -187,6 +187,7 @@ function metricCard(label, value, unit, opts = {}) {
   t.append(el("div", "value", `${num(value)}<span class="unit">${unit || ""}</span>`));
   if (typeof value === "number" && ref != null) t.append(cmpBar(value, ref, unit || "", refLabel));
   else if (sub) t.append(el("div", "sub", sub));
+  if (opts.metric) asMetricLink(t, opts.metric, label);
   return t;
 }
 
@@ -202,23 +203,24 @@ function renderTiles(d) {
   box.innerHTML = "";
   box.classList.add("reveal");
   const hv = d.vitals?.hrv || {}, rh = d.vitals?.rhr || {};
-  const n0 = (d.nights || [])[0] || {};
-  box.append(metricCard("HRV (RMSSD)", hv.latest, " ms", { deltaPct: hv.delta_pct, ref: hv.baseline, good: "up" }));
-  box.append(metricCard("Resting HR", rh.latest, " bpm", { deltaPct: rh.delta_pct, ref: rh.baseline, good: "down" }));
+  // the latest main sleep, not a nap: the same night the efficiency history uses
+  const n0 = (d.nights || []).find((n) => (n.in_bed_h || 0) >= MAIN_SLEEP_H) || {};
+  box.append(metricCard("HRV (RMSSD)", hv.latest, " ms", { deltaPct: hv.delta_pct, ref: hv.baseline, good: "up", metric: "hrv" }));
+  box.append(metricCard("Resting HR", rh.latest, " bpm", { deltaPct: rh.delta_pct, ref: rh.baseline, good: "down", metric: "rhr" }));
   const eff = n0.efficiency;
   box.append(metricCard("Sleep efficiency", eff, "%", {
-    ref: 85, refLabel: "target", good: "up",
+    ref: 85, refLabel: "target", good: "up", metric: "eff",
     status: eff == null ? null : eff >= 85 ? { label: "Normal", kind: "ok" } : eff >= 75 ? { label: "Fair", kind: "neutral" } : { label: "Low", kind: "warn" },
   }));
   const cv = d.cardio;
   if (cv && cv.vascular_age != null) {
     const diff = cv.vascular_age - cv.chronological_age;
     box.append(metricCard("Vascular age", cv.vascular_age, " yr", {
-      ref: cv.chronological_age, refLabel: "your age", good: "down",
+      ref: cv.chronological_age, refLabel: "your age", good: "down", metric: "va",
       status: diff < -0.5 ? { label: "Younger", kind: "ok" } : diff > 0.5 ? { label: "Older", kind: "warn" } : { label: "In line", kind: "neutral" },
     }));
   } else {
-    box.append(metricCard("Vascular age", "—", "", { sub: cvaMissing(d).short }));
+    box.append(metricCard("Vascular age", "—", "", { sub: cvaMissing(d).short, metric: "va" }));
   }
 }
 
@@ -570,8 +572,12 @@ function renderCardio(d) {
     if (vo2Kv) { const kvs = el("div", "kvs"); kvs.append(vo2Kv); box.append(kvs); }
     return;
   }
-  box.append(el("div", "big-metric", `<span class="n">${cv.vascular_age}</span><span class="u">years vascular age</span>`));
-  box.append(el("div", "sub", `${relAge(cv.vascular_age - cv.chronological_age).long} your age (${cv.chronological_age})`));
+  const va = el("div", "mx-link-block");
+  va.append(el("div", "big-metric", `<span class="n">${cv.vascular_age}</span><span class="u">years vascular age</span>`));
+  va.append(el("div", "sub", `${relAge(cv.vascular_age - cv.chronological_age).long} your age (${cv.chronological_age})`));
+  va.append(el("span", "mx-more", "History →"));
+  asMetricLink(va, "va", "Vascular age");
+  box.append(va);
   const kvs = el("div", "kvs");
   kvs.append(el("div", "kv", `<div class="k">Pulse-wave velocity</div><div class="v">${cv.pwv_ms != null ? cv.pwv_ms + " m/s" : "—"}</div>`));
   kvs.append(el("div", "kv", `<div class="k">Segments analysed</div><div class="v">${num(cv.segments)}</div>`));
@@ -598,6 +604,264 @@ function renderSpo2(d) {
   g.append(fill);
   box.append(g);
   box.append(el("div", "scale", `<span>${SPO2_MIN}</span><span>healthy ≥ ${SPO2_HEALTHY}</span><span>100</span>`));
+  box.append(el("span", "mx-more", "History →"));
+  asMetricLink(box, "spo2", "Blood oxygen");
+}
+
+// ── metric history: click a vital for its trend over 1d … 1y ──
+// A day's value comes from that morning's main sleep — the night the day view shows
+// (nightForDay) — so a tile, its day page and its history agree. Vascular age is the
+// CVA model's own per-day estimate (cardio.daily). Mirrors the iOS VitalTrendView.
+let LAST_SUMMARY = null;
+const METRIC_RANGES = [["1d", 1], ["1w", 7], ["1m", 30], ["3m", 91], ["6m", 182], ["1y", 365]];
+let METRIC_RANGE = "1m";
+const METRICS = {
+  hrv: {
+    title: "HRV", unit: "ms", dp: 0, night: (n) => n.hrv_ms, lane: "hrv", laneTitle: "Overnight HRV",
+    caption: "Average overnight RMSSD from each morning's main sleep. Higher is generally better.",
+    ref: (d) => (d.vitals?.hrv?.baseline != null ? [d.vitals.hrv.baseline, "baseline"] : null),
+  },
+  rhr: {
+    title: "Resting heart rate", unit: "bpm", dp: 0, night: (n) => n.rhr, lane: "hr", laneTitle: "Overnight heart rate",
+    caption: "Lowest overnight heart rate from each morning's main sleep. Lower is generally better. 1d shows that night's heart rate.",
+    ref: (d) => (d.vitals?.rhr?.baseline != null ? [d.vitals.rhr.baseline, "baseline"] : null),
+  },
+  eff: {
+    title: "Sleep efficiency", unit: "%", dp: 0, bounds: [0, 100], night: (n) => n.efficiency,
+    caption: "Time asleep as a share of time in bed, for each morning's main sleep. 1d shows that night's stages.",
+    ref: () => [85, "target"],
+  },
+  va: {
+    title: "Vascular age", unit: "yr", dp: 1,
+    days: (d) => (d.cardio?.daily || []).map((x) => ({ day: x.date, v: x.vascular_age, n: x.segments })),
+    caption: "Estimated each day from that day's pulse readings alone, so it moves more than the headline figure, which uses all of them.",
+    ref: (d) => (d.cardio?.chronological_age != null ? [d.cardio.chronological_age, "your age"] : null),
+  },
+  spo2: {
+    title: "Blood oxygen", unit: "%", dp: 0, bounds: [0, 100], night: (n) => n.spo2_mean, lane: "spo2", laneTitle: "Overnight SpO₂",
+    caption: "Average overnight SpO₂ from each morning's main sleep. 95% and above is typical.",
+    ref: () => [95, "healthy"],
+  },
+};
+
+const dayNum = (ymd) => { const [y, m, d] = ymd.split("-").map(Number); return Date.UTC(y, m - 1, d) / 864e5; };
+const numDay = (n) => new Date(n * 864e5).toISOString().slice(0, 10);
+const fmtMetric = (m, v) => (v == null ? "—" : (+v).toFixed(m.dp));
+const withUnit = (m, v) => `${fmtMetric(m, v)}${m.unit === "%" ? "%" : " " + m.unit}`;
+
+// [{day, t, v}] oldest first: one value per wake date.
+function metricDaily(d, key) {
+  const m = METRICS[key];
+  const rows = m.days ? m.days(d)
+    : [...new Set((d.nights || []).map(wakeYmd).filter(Boolean))].map((day) => {
+        const n = nightForDay(d, day);
+        return { day, v: n ? m.night(n) : null };
+      });
+  return rows.filter((r) => r.day && r.v != null && Number.isFinite(+r.v))
+    .map((r) => ({ ...r, v: +r.v, t: dayNum(r.day) }))
+    .sort((a, b) => a.t - b.t);
+}
+
+function niceStep(raw) {
+  const p = 10 ** Math.floor(Math.log10(raw || 1)), n = raw / p;
+  return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
+}
+
+// Single-series line chart with a dashed reference line and a snapping crosshair.
+// pts: [{x, v, label}] sorted by x; o: {x0, x1, gap, ref:[v,label], unit, dp, xTicks:[[x,label]]}
+function metricChart(box, pts, o) {
+  box.innerHTML = "";
+  const W = Math.max(280, box.clientWidth || 640), H = 220;
+  const L = 40, R = 16, T = 14, B = 24, pw = W - L - R, ph = H - T - B;
+  const vals = pts.map((p) => p.v).concat(o.ref ? [o.ref[0]] : []);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  const pad = Math.max((hi - lo) * 0.15, o.dp ? 0.5 : 1);
+  const step = niceStep((hi - lo + 2 * pad) / 5);
+  lo = Math.floor((lo - pad) / step) * step; hi = Math.ceil((hi + pad) / step) * step;
+  if (o.bounds) { lo = Math.max(lo, o.bounds[0]); hi = Math.min(hi, o.bounds[1]); }
+  const xs = (x) => L + (o.x1 > o.x0 ? (x - o.x0) / (o.x1 - o.x0) : 0.5) * pw;
+  const ys = (v) => T + (1 - (v - lo) / (hi - lo)) * ph;
+  const tickDp = step % 1 ? 1 : 0;
+  let grid = "";
+  for (let v = lo; v <= hi + step / 2; v += step) {
+    grid += `<line x1="${L}" x2="${W - R}" y1="${ys(v).toFixed(1)}" y2="${ys(v).toFixed(1)}"/>` +
+      `<text x="${L - 8}" y="${(ys(v) + 3).toFixed(1)}" text-anchor="end">${v.toFixed(tickDp)}</text>`;
+  }
+  // drop labels that would collide on a narrow screen; the last (newest) always stays
+  const ticks = [];
+  for (const t of o.xTicks || []) {
+    while (ticks.length && xs(t[0]) - xs(ticks.at(-1)[0]) < 70) {
+      if (t === (o.xTicks || []).at(-1)) ticks.pop(); else break;
+    }
+    if (!ticks.length || xs(t[0]) - xs(ticks.at(-1)[0]) >= 70) ticks.push(t);
+  }
+  const xt = ticks.map(([x, label], i, a) =>
+    `<text x="${xs(x).toFixed(1)}" y="${H - 6}" text-anchor="${i === 0 && a.length > 1 ? "start" : i === a.length - 1 && a.length > 1 ? "end" : "middle"}">${esc(label)}</text>`).join("");
+  let d = "";
+  pts.forEach((p, i) => {
+    const brk = i === 0 || p.x - pts[i - 1].x > o.gap;
+    d += `${brk ? "M" : "L"}${xs(p.x).toFixed(1)} ${ys(p.v).toFixed(1)} `;
+  });
+  // dots only where they have room; a dense line reads better bare
+  const roomy = o.dotEvery != null && pw / o.dotEvery >= 8;
+  // a lone point between gaps has no line, so it always gets a dot
+  const lone = (i) => (i === 0 || pts[i].x - pts[i - 1].x > o.gap) && (i === pts.length - 1 || pts[i + 1].x - pts[i].x > o.gap);
+  const dots = pts.map((p, i) => (roomy || lone(i)
+    ? `<circle class="mx-dot" cx="${xs(p.x).toFixed(1)}" cy="${ys(p.v).toFixed(1)}" r="4"/>` : "")).join("");
+  // the reference line is named in a key under the plot, where it can't sit on the data
+  const ref = o.ref
+    ? `<line class="mx-ref" x1="${L}" x2="${W - R}" y1="${ys(o.ref[0]).toFixed(1)}" y2="${ys(o.ref[0]).toFixed(1)}"/>`
+    : "";
+  box.innerHTML = `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(o.aria || "")}">
+    <g class="mx-grid">${grid}</g><g class="mx-axis">${xt}</g>${ref}
+    <path class="mx-line" d="${d}"/>${dots}
+    <line class="mx-cross" y1="${T}" y2="${T + ph}" visibility="hidden"/>
+    <circle class="mx-dot mx-hot" r="5" visibility="hidden"/>
+    <rect class="mx-hit" x="${L}" y="0" width="${pw}" height="${H}" fill="transparent"/>
+  </svg><div class="mx-tip" hidden></div>` +
+    (o.ref ? `<div class="mx-key"><i></i>${esc(o.ref[1])} ${esc(withUnit(o, o.ref[0]))}</div>` : "");
+  const svg = box.querySelector("svg"), cross = svg.querySelector(".mx-cross"), hot = svg.querySelector(".mx-hot");
+  const tip = box.querySelector(".mx-tip");
+  const show = (clientX) => {
+    const x = clientX - svg.getBoundingClientRect().left;
+    let best = pts[0];
+    for (const p of pts) if (Math.abs(xs(p.x) - x) < Math.abs(xs(best.x) - x)) best = p;
+    const px = xs(best.x), py = ys(best.v);
+    cross.setAttribute("x1", px); cross.setAttribute("x2", px); cross.setAttribute("visibility", "visible");
+    hot.setAttribute("cx", px); hot.setAttribute("cy", py); hot.setAttribute("visibility", "visible");
+    tip.innerHTML = "";
+    tip.append(el("b", "", esc(withUnit(o, best.v))), el("span", "", esc(best.label)));
+    tip.hidden = false;
+    tip.style.left = Math.min(W - 60, Math.max(60, px)) + "px";
+    tip.style.top = Math.max(0, py - 12) + "px";
+  };
+  const hide = () => { cross.setAttribute("visibility", "hidden"); hot.setAttribute("visibility", "hidden"); tip.hidden = true; };
+  const hit = svg.querySelector(".mx-hit");
+  hit.addEventListener("pointermove", (e) => show(e.clientX));
+  hit.addEventListener("pointerdown", (e) => show(e.clientX));
+  hit.addEventListener("pointerleave", hide);
+}
+
+// evenly spaced date labels across a day-number window
+function dayTicks(x0, x1) {
+  const n = x1 - x0 <= 7 ? x1 - x0 : 4;
+  const out = [];
+  for (let i = 0; i <= n; i++) {
+    const t = Math.round(x0 + (i * (x1 - x0)) / Math.max(1, n));
+    if (!out.length || out.at(-1)[0] !== t) out.push([t, fmtDay(numDay(t))]);
+  }
+  return out;
+}
+
+// local hh:00 labels every 2 h across a night
+function hourTicks(u0, u1) {
+  const tz = d0TZ() * 3600, out = [];
+  for (let t = Math.ceil((u0 + tz) / 7200) * 7200 - tz; t <= u1; t += 7200)
+    out.push([t, new Date((t + tz) * 1000).toISOString().slice(11, 16)]);
+  return out;
+}
+const clockOf = (unix) => new Date((unix + d0TZ() * 3600) * 1000).toISOString().slice(11, 16);
+
+function metricStats(m, vals, countLabel) {
+  const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+  return `<div class="stat-strip mx-stats">${statTile("Average", esc(withUnit(m, avg)))}${statTile("Low", esc(withUnit(m, Math.min(...vals))))}` +
+    `${statTile("High", esc(withUnit(m, Math.max(...vals))))}${statTile(countLabel, vals.length)}</div>`;
+}
+
+function metricTable(m, rows, head) {
+  return `<details class="mx-table"><summary>Show values</summary><table><thead><tr><th>${esc(head)}</th><th>${esc(m.title)}</th></tr></thead><tbody>` +
+    rows.slice().reverse().map((r) => `<tr><td>${esc(r.label)}</td><td>${esc(withUnit(m, r.v))}</td></tr>`).join("") +
+    `</tbody></table></details>`;
+}
+
+function renderMetricRange(dlg, d, key) {
+  const m = METRICS[key];
+  const body = dlg.querySelector(".mx-body");
+  const all = metricDaily(d, key);
+  const ref = m.ref(d);
+  dlg.querySelectorAll(".mx-ranges button").forEach((b) => b.classList.toggle("active", b.dataset.range === METRIC_RANGE));
+  if (!all.length) {
+    body.innerHTML = `<p class="sd-copy">${key === "va" ? esc(cvaMissing(d).long) : "No readings yet."}</p>`;
+    return;
+  }
+  const last = all.at(-1);
+  const opts = { unit: m.unit, dp: m.dp, bounds: m.bounds, ref };
+
+  if (METRIC_RANGE === "1d") {
+    const n = key === "va" ? null : nightForDay(d, last.day);
+    const head = `<div class="sd-value">${fmtMetric(m, last.v)} <span>${esc(m.unit)} · ${esc(dayTitle(last.day))}</span></div>`;
+    const lane = m.lane && n?.series_t?.[m.lane];
+    if (lane && lane.length > 1) {
+      const pts = lane.map(([u, v]) => ({ x: u, v, label: clockOf(u) }));
+      body.innerHTML = `${head}<p class="subhead">${esc(m.laneTitle)} · ${esc(n.start)}–${esc(n.end)}</p><div class="mx-chart"></div>` +
+        metricStats(m, pts.map((p) => p.v), "Readings") + metricTable(m, pts, "Time");
+      metricChart(body.querySelector(".mx-chart"), pts, {
+        ...opts, ref: key === "rhr" ? null : ref, x0: n.start_unix, x1: n.end_unix, gap: LANE_GAP_S,
+        xTicks: hourTicks(n.start_unix, n.end_unix), aria: `${m.laneTitle}, ${dayTitle(last.day)}`,
+      });
+    } else if (key === "eff" && n?.stages_full?.length) {
+      body.innerHTML = `${head}<p class="subhead">Sleep stages · ${esc(n.start)}–${esc(n.end)}</p>` +
+        `<div class="mx-hypno">${hypnoSvg(n.stages_full, 640, 120)}</div>` +
+        `<div class="sd-axis"><span>${esc(n.start)}</span><span>${esc(n.end)}</span></div>`;
+      body.querySelector(".mx-hypno").append(stageLegend());
+    } else {
+      const note = key === "va"
+        ? `One estimate per day, from ${last.n ?? "the"} pulse segments recorded that day. Pick a longer range to see the trend.`
+        : "No overnight readings for this night. Pick a longer range to see the trend.";
+      body.innerHTML = `${head}<p class="sd-copy">${note}</p>`;
+    }
+    return;
+  }
+
+  const days = METRIC_RANGES.find(([r]) => r === METRIC_RANGE)[1];
+  const x1 = last.t, x0 = x1 - (days - 1);
+  const pts = all.filter((p) => p.t >= x0).map((p) => ({ x: p.t, v: p.v, label: dayTitle(p.day) }));
+  const unitWord = key === "va" ? "Days" : "Nights";
+  if (!pts.length) {
+    body.innerHTML = `<p class="sd-copy">No readings in this period.</p>`;
+    return;
+  }
+  const delta = ref ? pts.at(-1).v - ref[0] : null;
+  const since = all[0].t > x0 ? ` · data from ${fmtDay(all[0].day)}` : "";
+  body.innerHTML = `<div class="sd-value">${fmtMetric(m, pts.at(-1).v)} <span>${esc(m.unit)} · ${esc(dayTitle(numDay(pts.at(-1).x)))}</span></div>` +
+    `<div class="dialog-sub">${delta == null ? "" : `${delta >= 0 ? "+" : "−"}${esc(withUnit(m, Math.abs(delta)))} vs ${esc(ref[1])}`}${since}</div>` +
+    `<div class="mx-chart"></div>` + metricStats(m, pts.map((p) => p.v), unitWord) + metricTable(m, pts, "Date");
+  metricChart(body.querySelector(".mx-chart"), pts, {
+    ...opts, x0, x1, gap: 1, dotEvery: days, xTicks: dayTicks(x0, x1),
+    aria: `${m.title} over the past ${days} days`,
+  });
+}
+
+function openMetric(key) {
+  const d = LAST_SUMMARY, m = METRICS[key];
+  if (!d || !m) return;
+  let dlg = $("metric-dialog");
+  if (!dlg) {
+    dlg = el("dialog", "dialog metric-dialog"); dlg.id = "metric-dialog";
+    document.body.append(dlg);
+    dlg.addEventListener("click", (e) => { if (e.target === dlg) dlg.close(); });
+  }
+  dlg.innerHTML = `<form method="dialog">
+    <div class="sd-detail-head"><div><h3>${esc(m.title)}</h3><div class="dialog-sub">${esc(m.caption)}</div></div><button class="dd-close" aria-label="Close">×</button></div>
+    <div class="sd-tabs mx-ranges" role="group" aria-label="Range">${METRIC_RANGES.map(([r]) => `<button type="button" data-range="${r}">${r}</button>`).join("")}</div>
+    <div class="mx-body"></div>
+  </form>`;
+  dlg.querySelectorAll(".mx-ranges button").forEach((b) => b.addEventListener("click", () => {
+    METRIC_RANGE = b.dataset.range;
+    renderMetricRange(dlg, d, key);
+  }));
+  dlg.showModal();
+  renderMetricRange(dlg, d, key); // after showModal so the chart can measure its width
+}
+
+// make an element open a metric's history on click / Enter / Space
+function asMetricLink(node, key, label) {
+  node.classList.add("metric-link");
+  node.tabIndex = 0;
+  node.setAttribute("role", "button");
+  node.setAttribute("aria-label", `${label}: show history`);
+  node.onclick = () => openMetric(key);
+  node.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openMetric(key); } };
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -2356,6 +2620,7 @@ async function load() {
   }
   CURRENT_PROFILE = d.profile || null;
   CURRENT_TZ = d.tz || 0;
+  LAST_SUMMARY = d;
   LAST_DEVICE_SERIAL = d.device && d.device.serial;
   $("digest").classList.remove("skeleton", "skeleton-text");
   $("digest").classList.add("reveal");

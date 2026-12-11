@@ -230,14 +230,16 @@ struct VitalCell: View {
 }
 
 enum VitalPeriod: String, CaseIterable {
-    case d7 = "7d", d14 = "14d", d30 = "30d", d90 = "90d", all = "all"
-    var days: Int? {
+    case d1 = "1d", w1 = "1w", m1 = "1m", m3 = "3m", m6 = "6m", y1 = "1y"
+    /// Days in the window. 1d shows the latest night's own readings instead.
+    var days: Int {
         switch self {
-        case .d7: return 7
-        case .d14: return 14
-        case .d30: return 30
-        case .d90: return 90
-        case .all: return nil
+        case .d1: return 1
+        case .w1: return 7
+        case .m1: return 30
+        case .m3: return 91
+        case .m6: return 182
+        case .y1: return 365
         }
     }
 }
@@ -260,24 +262,24 @@ private enum YMD {
     static func short(_ s: String) -> String { String(s.suffix(5)) }
 }
 
+struct ChartPoint { let x: Double; let value: Double }
+
+// A vital's history: 1d is the latest night's readings, 1w…1y one value per day.
+// Same ranges and rules as the web dashboard's metric dialog (openMetric in app.js).
 struct VitalTrendView: View {
     let s: Summary
     let kind: VitalKind
     @Environment(\.dismiss) private var dismiss
-    @State private var period: VitalPeriod = .d30
+    @State private var period: VitalPeriod = .m1
 
     private var all: [DatedVital] { kind.series(in: s) }
 
     /// Inclusive window ending on the latest sample, not wall-clock today — so a
-    /// ring that last synced weeks ago still has a 7d/30d chart to look at.
+    /// ring that last synced weeks ago still has a chart to look at.
     private var window: (start: String, end: String)? {
-        guard let end = all.last?.date else { return nil }
-        guard let days = period.days,
-              let endDate = YMD.date(end),
-              let startDate = YMD.utc.date(byAdding: .day, value: -(days - 1), to: endDate)
-        else {
-            return all.first.map { ($0.date, end) }
-        }
+        guard let end = all.last?.date, let endDate = YMD.date(end),
+              let startDate = YMD.utc.date(byAdding: .day, value: -(period.days - 1), to: endDate)
+        else { return nil }
         return (YMD.string(startDate), end)
     }
 
@@ -285,6 +287,9 @@ struct VitalTrendView: View {
         guard let window else { return [] }
         return all.filter { $0.date >= window.start && $0.date <= window.end }
     }
+
+    /// The night behind the latest value, for the 1d view.
+    private var night: NightRow? { all.last.flatMap { s.night(forDay: $0.date) } }
 
     var body: some View {
         NavigationStack {
@@ -304,38 +309,15 @@ struct VitalTrendView: View {
                             ForEach(VitalPeriod.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                         }
                         .pickerStyle(.segmented)
-                        if let last = points.last {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Text(format(last.value)).font(Obs.mono(34, .medium)).foregroundStyle(Obs.ink)
-                                Text(kind.unit).font(Obs.mono(14)).foregroundStyle(Obs.ink2)
-                            }
-                            HStack(spacing: 8) {
-                                Text(last.date).font(Obs.mono(12)).foregroundStyle(Obs.muted)
-                                if let d = deltaPct {
-                                    Text("\(d >= 0 ? "+" : "")\(d, specifier: "%.0f")% vs base")
-                                        .font(Obs.mono(12)).foregroundStyle(accent)
-                                }
-                            }
-                        }
-                        if points.count > 1, let window {
-                            VitalTrendChart(points: points, start: window.start, end: window.end,
-                                            baseline: kind.baseline(in: s),
-                                            accent: accent, decimals: kind.decimals)
-                            let values = points.map(\.value)
-                            let avg = values.reduce(0, +) / Double(values.count)
-                            VStack(spacing: 10) {
-                                ObsStat(label: "average", value: "\(format(avg)) \(kind.unit)")
-                                if let lo = values.min() { ObsStat(label: "low", value: "\(format(lo)) \(kind.unit)") }
-                                if let hi = values.max() { ObsStat(label: "high", value: "\(format(hi)) \(kind.unit)") }
-                                ObsStat(label: "nights", value: "\(points.count)")
-                            }
-                            .obsCard()
-                        } else if all.isEmpty {
-                            Text("No readings yet.")
+                        if all.isEmpty {
+                            Text(kind == .vascularAge
+                                 ? "No daily estimates yet. They need the cardio PPG feature and a new sync."
+                                 : "No readings yet.")
                                 .font(Obs.mono(12)).foregroundStyle(Obs.ink2)
+                        } else if period == .d1 {
+                            dayView
                         } else {
-                            Text("Not enough nights in this period yet.")
-                                .font(Obs.mono(12)).foregroundStyle(Obs.ink2)
+                            trendView
                         }
                     }
                     .padding(24)
@@ -347,13 +329,98 @@ struct VitalTrendView: View {
         }
     }
 
-    private var deltaPct: Double? {
-        guard let last = points.last, let base = kind.baseline(in: s), base > 0 else { return nil }
-        return (last.value - base) / base * 100
+    @ViewBuilder private var trendView: some View {
+        if let last = points.last { headline(last) }
+        let chartPoints = points.compactMap { p in
+            YMD.date(p.date).map { ChartPoint(x: $0.timeIntervalSince1970, value: p.value) }
+        }
+        if chartPoints.count > 1, let window,
+           let t0 = YMD.date(window.start)?.timeIntervalSince1970,
+           let t1 = YMD.date(window.end)?.timeIntervalSince1970 {
+            // a missed night breaks the line rather than being drawn through
+            VitalTrendChart(points: chartPoints, x0: t0, x1: t1, gap: 86_400 * 1.5,
+                            labels: dayLabels(window), reference: kind.reference(in: s),
+                            accent: accent, decimals: kind.decimals, dots: period.days <= 31)
+            stats(points.map(\.value), count: kind.countLabel)
+        } else {
+            Text("Not enough \(kind.countLabel) in this period yet.")
+                .font(Obs.mono(12)).foregroundStyle(Obs.ink2)
+        }
     }
 
+    @ViewBuilder private var dayView: some View {
+        if let last = all.last { headline(last) }
+        let lane = night.flatMap { kind.lane($0) } ?? []
+        let readings = lane.compactMap { $0.count == 2 ? ChartPoint(x: $0[0], value: $0[1]) : nil }
+        if readings.count > 1, let night, let u0 = night.start_unix, let u1 = night.end_unix {
+            ObsTag(kind.laneTitle, icon: "moon.fill")
+            VitalTrendChart(points: readings, x0: Double(u0), x1: Double(u1), gap: 15 * 60,
+                            labels: [night.start ?? "", night.end ?? ""],
+                            reference: kind == .heartRate ? nil : kind.reference(in: s),
+                            accent: accent, decimals: kind.decimals, dots: false)
+            stats(readings.map(\.value), count: "readings")
+        } else if kind == .efficiency, let night, let stages = night.hypnogram, !stages.isEmpty {
+            ObsTag("sleep stages", icon: "moon.fill")
+            Hypnogram(stages: stages, height: 80)
+            HStack {
+                Text(night.start ?? "")
+                Spacer()
+                Text(night.end ?? "")
+            }
+            .font(Obs.mono(10)).foregroundStyle(Obs.ink2)
+        } else {
+            Text(kind == .vascularAge
+                 ? "One estimate per day, from that day's pulse readings. Pick a longer range to see the trend."
+                 : "No overnight readings for this night. Pick a longer range to see the trend.")
+                .font(Obs.prose(14)).foregroundStyle(Obs.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func headline(_ last: DatedVital) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(format(last.value)).font(Obs.mono(34, .medium)).foregroundStyle(Obs.ink)
+                Text(kind.unit).font(Obs.mono(14)).foregroundStyle(Obs.ink2)
+            }
+            HStack(spacing: 8) {
+                Text(last.date).font(Obs.mono(12)).foregroundStyle(Obs.muted)
+                if let ref = kind.reference(in: s) {
+                    let diff = last.value - ref.value
+                    Text("\(diff >= 0 ? "+" : "−")\(format(abs(diff))) \(kind.unit) vs \(ref.label)")
+                        .font(Obs.mono(12)).foregroundStyle(accent)
+                }
+            }
+        }
+    }
+
+    private func stats(_ values: [Double], count: String) -> some View {
+        let avg = values.reduce(0, +) / Double(max(values.count, 1))
+        return VStack(spacing: 10) {
+            ObsStat(label: "average", value: "\(format(avg)) \(kind.unit)")
+            if let lo = values.min() { ObsStat(label: "low", value: "\(format(lo)) \(kind.unit)") }
+            if let hi = values.max() { ObsStat(label: "high", value: "\(format(hi)) \(kind.unit)") }
+            ObsStat(label: count, value: "\(values.count)")
+        }
+        .obsCard()
+    }
+
+    private func dayLabels(_ window: (start: String, end: String)) -> [String] {
+        guard let a = YMD.date(window.start), let b = YMD.date(window.end), b > a else {
+            return [YMD.short(window.start), YMD.short(window.end)]
+        }
+        let mid = YMD.string(Date(timeIntervalSince1970: (a.timeIntervalSince1970 + b.timeIntervalSince1970) / 2))
+        if mid == window.start || mid == window.end { return [YMD.short(window.start), YMD.short(window.end)] }
+        return [YMD.short(window.start), YMD.short(mid), YMD.short(window.end)]
+    }
+
+    /// Tone of the latest value against the reference line.
     private var accent: Color {
-        Obs.tone(delta: deltaPct, goodWhenPositive: kind.goodWhenPositive)
+        guard let last = all.last, let ref = kind.reference(in: s), ref.value > 0 else {
+            return Obs.tone(delta: nil, goodWhenPositive: kind.goodWhenPositive)
+        }
+        return Obs.tone(delta: (last.value - ref.value) / ref.value * 100,
+                        goodWhenPositive: kind.goodWhenPositive)
     }
 
     private func format(_ v: Double) -> String {
@@ -362,29 +429,28 @@ struct VitalTrendView: View {
 }
 
 private struct VitalTrendChart: View {
-    let points: [DatedVital]
-    let start: String
-    let end: String
-    let baseline: Double?
+    let points: [ChartPoint]
+    let x0: Double
+    let x1: Double
+    /// Points further apart than this (in x units) are not joined.
+    let gap: Double
+    /// Spread evenly under the plot.
+    let labels: [String]
+    let reference: (value: Double, label: String)?
     let accent: Color
     let decimals: Int
+    let dots: Bool
 
     var body: some View {
-        let values = points.map(\.value)
+        let values = points.map(\.value) + (reference.map { [$0.value] } ?? [])
         let lo = values.min() ?? 0
         let hi = values.max() ?? 1
         let pad = max(hi - lo, 1e-6) * 0.12
         let domainLo = lo - pad
         let domainHi = hi + pad
         let span = max(domainHi - domainLo, 1e-6)
-        let t0 = YMD.date(start)?.timeIntervalSince1970 ?? 0
-        let t1 = YMD.date(end)?.timeIntervalSince1970 ?? t0
-        let tSpan = max(t1 - t0, 1)
-        func x(_ date: String, _ width: CGFloat) -> CGFloat {
-            guard let t = YMD.date(date)?.timeIntervalSince1970 else { return 0 }
-            return width * CGFloat((t - t0) / tSpan)
-        }
-        return VStack(spacing: 8) {
+        let xSpan = max(x1 - x0, 1)
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .trailing, spacing: 0) {
                     Text(tick(domainHi)).font(Obs.mono(9)).foregroundStyle(Obs.muted)
@@ -402,62 +468,66 @@ private struct VitalTrendChart: View {
                         grid.addLine(to: CGPoint(x: size.width, y: y))
                         ctx.stroke(grid, with: .color(Obs.trace.opacity(0.4)), lineWidth: 0.5)
                     }
-                    func pt(_ date: String, _ value: Double) -> CGPoint {
-                        CGPoint(
-                            x: x(date, size.width),
-                            y: size.height * (1 - CGFloat((value - domainLo) / span))
-                        )
+                    func pt(_ p: ChartPoint) -> CGPoint {
+                        CGPoint(x: size.width * CGFloat((p.x - x0) / xSpan),
+                                y: size.height * (1 - CGFloat((p.value - domainLo) / span)))
                     }
-                    if let baseline, baseline.isFinite {
-                        let y = size.height * (1 - CGFloat((baseline - domainLo) / span))
-                        if y >= 0, y <= size.height {
-                            var reference = Path()
-                            reference.move(to: CGPoint(x: 0, y: y))
-                            reference.addLine(to: CGPoint(x: size.width, y: y))
-                            ctx.stroke(reference, with: .color(Obs.ink.opacity(0.35)),
-                                       style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                    if let reference, reference.value.isFinite {
+                        let y = size.height * (1 - CGFloat((reference.value - domainLo) / span))
+                        var line = Path()
+                        line.move(to: CGPoint(x: 0, y: y))
+                        line.addLine(to: CGPoint(x: size.width, y: y))
+                        ctx.stroke(line, with: .color(Obs.ink.opacity(0.35)),
+                                   style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                    }
+                    // runs of points no further apart than `gap`; gaps stay gaps
+                    var runs: [[CGPoint]] = []
+                    var previousX: Double?
+                    for p in points {
+                        if let px = previousX, p.x - px <= gap {
+                            runs[runs.count - 1].append(pt(p))
+                        } else {
+                            runs.append([pt(p)])
+                        }
+                        previousX = p.x
+                    }
+                    for run in runs {
+                        let line = monotonePath(run)
+                        ctx.stroke(line, with: .color(accent.opacity(0.12)),
+                                   style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
+                        ctx.stroke(line, with: .color(accent),
+                                   style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+                        // a lone point has no line, so it always gets its dot
+                        guard dots || run.count == 1 else { continue }
+                        for p in run {
+                            let r: CGFloat = 2.4
+                            ctx.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)),
+                                     with: .color(accent.opacity(0.8)))
                         }
                     }
-                    let dots = points.map { pt($0.date, $0.value) }
-                    let line = monotonePath(dots)
-                    ctx.stroke(line, with: .color(accent.opacity(0.12)),
-                               style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
-                    ctx.stroke(line, with: .color(accent),
-                               style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
-                    for (i, p) in dots.enumerated() {
-                        let last = i == dots.count - 1
-                        let r: CGFloat = last ? 3.2 : 2.1
+                    if let last = points.last {
+                        let p = pt(last), r: CGFloat = 3.2
                         ctx.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)),
-                                 with: .color(accent.opacity(last ? 1 : 0.7)))
+                                 with: .color(accent))
                     }
                 }
                 .frame(height: 200)
-                .accessibilityLabel("Trend from \(YMD.short(start)) to \(YMD.short(end))")
+                .accessibilityLabel("Trend from \(labels.first ?? "") to \(labels.last ?? "")")
             }
-            HStack {
-                Text(YMD.short(start)).font(Obs.mono(10)).foregroundStyle(Obs.ink2)
-                Spacer()
-                if let mid = midpoint {
-                    Text(YMD.short(mid)).font(Obs.mono(10)).foregroundStyle(Obs.muted)
-                    Spacer()
+            HStack(spacing: 0) {
+                ForEach(Array(labels.enumerated()), id: \.offset) { index, label in
+                    if index > 0 { Spacer(minLength: 4) }
+                    Text(label).font(Obs.mono(10)).foregroundStyle(Obs.ink2)
                 }
-                Text(YMD.short(end)).font(Obs.mono(10)).foregroundStyle(Obs.ink2)
             }
-            if baseline != nil {
+            .padding(.leading, 44)
+            if let reference {
                 HStack(spacing: 5) {
                     Rectangle().fill(Obs.ink.opacity(0.35)).frame(width: 16, height: 1)
-                    Text("baseline").font(Obs.mono(10)).foregroundStyle(Obs.ink2)
+                    Text("\(reference.label) \(tick(reference.value))").font(Obs.mono(10)).foregroundStyle(Obs.ink2)
                 }
             }
         }
-    }
-
-    private var midpoint: String? {
-        guard let a = YMD.date(start), let b = YMD.date(end), b > a else { return nil }
-        let mid = Date(timeIntervalSince1970: (a.timeIntervalSince1970 + b.timeIntervalSince1970) / 2)
-        let s = YMD.string(mid)
-        if s == start || s == end { return nil }
-        return s
     }
 
     private func tick(_ v: Double) -> String {

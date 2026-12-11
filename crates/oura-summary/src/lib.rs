@@ -2997,9 +2997,16 @@ pub fn build_summary(
         .collect::<serde_json::Map<_, _>>()
         .into();
 
-    let hrv_by_night: Vec<Option<f64>> = nights.iter().map(|n| mean(&n.rmssd)).collect();
-    let rhr_by_night: Vec<Option<f64>> = nights
-        .iter()
+    // Main sleeps only, like the per-night baselines: a 20-minute nap's HRV is not
+    // "last night's" HRV, and letting it be the latest value swung the tiles and the
+    // digest by tens of percent.
+    let main_sleeps = || {
+        nights
+            .iter()
+            .filter(|n| n.end_ds - n.start_ds >= sleep_score::MIN_BASELINE_SLEEP_DS)
+    };
+    let hrv_by_night: Vec<Option<f64>> = main_sleeps().map(|n| mean(&n.rmssd)).collect();
+    let rhr_by_night: Vec<Option<f64>> = main_sleeps()
         .map(|n| n.hr.iter().cloned().reduce(f64::min))
         .collect();
     let hrv_stat = vital_stat(&hrv_by_night);
@@ -4212,6 +4219,10 @@ mod tests {
         // index 1 = Night 2 (3rd main night, has only 2 prior main nights because nap is excluded -> NO physiology component!)
         let nights_before = sum_before["nights"].as_array().unwrap();
         assert_eq!(nights_before.len(), 5);
+        // The headline vitals skip the nap too: its HRV of 15 is not a night's HRV.
+        let hrv_series = sum_before["vitals"]["hrv"]["series"].as_array().unwrap();
+        assert_eq!(hrv_series, &vec![json!(60.0), json!(58.0), json!(62.0), json!(50.0)]);
+        assert_eq!(sum_before["vitals"]["rhr"]["latest"], json!(54.0));
         let night3_before = &nights_before[0]["sleep_score"];
         let night2_before = &nights_before[1]["sleep_score"];
 

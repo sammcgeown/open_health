@@ -1060,3 +1060,39 @@ body.page-open { overflow: hidden; }
 .research fieldset { border: 1px solid var(--line); border-radius: var(--radius-sm); display: grid; gap: 4px; padding: 8px 10px; margin: 4px 0; }
 .research legend { color: var(--muted); padding: 0 4px; }
 .research .muted { color: var(--muted); margin: 0; }
+
+/* ── metric history (click a vital) ── */
+.metric-link { cursor: pointer; }
+.metric-link:focus-visible { outline: var(--focus-ring); outline-offset: 3px; }
+.tile.metric-link:hover .label { color: var(--accent); }
+.mx-link-block { border-radius: var(--radius-sm); }
+.mx-more { display: block; margin-top: 10px; font: 11px var(--mono); color: var(--faint); transition: color .15s; }
+.metric-link:hover .mx-more { color: var(--accent); }
+.metric-dialog { width: min(720px, calc(100vw - 32px)); }
+.mx-ranges { grid-template-columns: repeat(6, 1fr); }
+.mx-body .sd-value { margin-top: 4px; }
+.mx-body .subhead { margin: 16px 0 8px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--faint); }
+.mx-chart { position: relative; height: 220px; margin: 14px 0 30px; }
+.mx-chart svg { display: block; overflow: visible; }
+.mx-grid line { stroke: var(--line); stroke-width: 1; }
+.mx-grid text, .mx-axis text { font: 10px var(--mono); fill: var(--faint); }
+.mx-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.mx-dot { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
+.mx-ref { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 4; }
+.mx-key { position: absolute; right: 16px; bottom: -16px; font: 10px var(--mono); color: var(--muted); display: flex; align-items: center; gap: 6px; }
+.mx-key i { width: 16px; border-top: 1px dashed var(--muted); }
+.mx-cross { stroke: var(--muted); stroke-width: 1; }
+.mx-hit { cursor: crosshair; touch-action: pan-y; }
+.mx-tip {
+  position: absolute; transform: translate(-50%, -100%); pointer-events: none; white-space: nowrap;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-sm);
+  padding: 5px 9px; font: 11px var(--mono); color: var(--muted); box-shadow: 0 4px 14px rgba(0,0,0,.12);
+}
+.mx-tip b { display: block; font-size: 13px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+.mx-hypno { margin: 8px 0 4px; }
+.mx-hypno .lane-svg { position: static; width: 100%; height: 120px; display: block; }
+.mx-table { margin: 4px 0 8px; font-size: 12.5px; }
+.mx-table summary { cursor: pointer; color: var(--muted); font: 11px var(--mono); }
+.mx-table table { width: 100%; border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
+.mx-table th, .mx-table td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line-soft); }
+.mx-table th { font-weight: 560; color: var(--faint); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }

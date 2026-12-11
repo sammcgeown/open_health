@@ -96,6 +96,7 @@ enum ModelCacheStore {
     // sleep recovery.
     static let version = 11
     static let cvaFile = "cva-model-cache.json"
+    static let cvaDailyFile = "cva-daily-model-cache.json"
     static let illnessFile = "illness-model-cache.json"
     static let activityFile = "activity-model-cache.json"
     static let stagingFile = "sleep-staging-cache.json"
@@ -179,6 +180,7 @@ enum ModelCacheStore {
     static func clearAll() {
         queue.sync {
             try? FileManager.default.removeItem(at: url(cvaFile))
+            try? FileManager.default.removeItem(at: url(cvaDailyFile))
             try? FileManager.default.removeItem(at: url(illnessFile))
             try? FileManager.default.removeItem(at: url(activityFile))
             try? FileManager.default.removeItem(at: url(stagingFile))

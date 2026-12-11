@@ -30,7 +30,11 @@ chronological age and adjusted by PPG morphology), so pass real demographics for
 meaningful number. daily_pwv (m/s) is PPG-only.
 
 Usage: python tools/run_cva_model.py [DB] [--sex M|F|O] [--age Y] [--height M]
-                                      [--ring N] [--since-cursor DS]
+                                      [--ring N] [--since-cursor DS] [--daily --tz H]
+
+--daily adds one estimate per local day (`daily` in the JSON) from that day's PPG
+alone, for the dashboard's vascular-age history. Days are dated with the shared ring
+clock (epoch_time), so undated PPG belongs to no day.
 (--weight is accepted but unused: cva_1_3_0's demographics has no weight column.)
 """
 import argparse
@@ -42,12 +46,15 @@ import numpy as np
 import torch
 
 from _common import resolve_db, resolve_model
+from epoch_time import build_epochs, is_dated, make_unix_s
 
 REPO = Path(__file__).resolve().parent.parent
 MODEL_NAME = "cva_1_3_0.pt"
 MODEL = resolve_model(REPO, "cva", MODEL_NAME)  # models.json may point the slot elsewhere
 SEG_LEN = 1500          # samples per segment (hard model constant)
 GAP_DS = 20             # >2 s (deciseconds) splits two PPG measurements
+# A day's estimate from fewer segments (≈30 s each) than this is noise, not a reading.
+MIN_DAY_SEGMENTS = 4
 
 
 def decode_cva_ppg_bodies(bodies):
@@ -75,10 +82,14 @@ def decode_cva_ppg_bodies(bodies):
     return np.asarray(samples, dtype=np.float32)
 
 
-def build_segments(db, since_ds):
+def build_segments(db, since_ds, day_of=None):
+    """PPG segments in time order, plus how many measurement runs they came from.
+
+    With `day_of(ds, captured_unix) -> "YYYY-MM-DD" | None`, also returns each
+    segment's day (the day its measurement run started), else that list is empty."""
     con = sqlite3.connect(str(db))
     rows = con.execute(
-        "SELECT ring_timestamp, body FROM events WHERE tag=129 AND ring_timestamp>? "
+        "SELECT ring_timestamp, body, captured_unix FROM events WHERE tag=129 AND ring_timestamp>? "
         "ORDER BY ring_timestamp",
         (since_ds,),
     ).fetchall()
@@ -94,12 +105,36 @@ def build_segments(db, since_ds):
             cur = []
         cur.append(i)
     runs.append(cur)
-    segs = []
+    segs, days = [], []
     for run in runs:
         wave = decode_cva_ppg_bodies([rows[k][1] for k in run])
+        day = day_of(rows[run[0]][0], rows[run[0]][2]) if day_of else None
         for s in range(0, len(wave) - SEG_LEN + 1, SEG_LEN):
             segs.append(wave[s : s + SEG_LEN])
-    return segs, len(runs)
+            days.append(day)
+    return segs, len(runs), (days if day_of else [])
+
+
+def day_labeller(db, tz_hours):
+    """`(ds, captured_unix) -> local "YYYY-MM-DD"`, or None for undated PPG."""
+    import datetime as dt
+    con = sqlite3.connect(str(db))
+    rows = con.execute(
+        "SELECT ring_timestamp, tag, decoded_json, captured_unix FROM events "
+        "WHERE decoded_json IS NOT NULL ORDER BY captured_unix, id"
+    ).fetchall()
+    con.close()
+    epochs = build_epochs(rows)
+    unix_s = make_unix_s(epochs)
+
+    def day_of(ds, captured_unix):
+        if not epochs or not is_dated(epochs, ds, captured_unix):
+            return None
+        t = unix_s(ds, captured_unix)
+        if t is None:
+            return None
+        return dt.datetime.fromtimestamp(t + tz_hours * 3600, dt.timezone.utc).strftime("%Y-%m-%d")
+    return day_of
 
 
 def load_profile(db):
@@ -122,6 +157,8 @@ def main():
     p.add_argument("--ring", type=float, default=None, help="ring size")
     p.add_argument("--since-cursor", type=int, default=0, help="only events with ring_timestamp > this")
     p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p.add_argument("--daily", action="store_true", help="also estimate each local day on its own")
+    p.add_argument("--tz", type=float, default=0.0, help="UTC offset in hours, for --daily")
     args = p.parse_args()
     if not MODEL.exists():
         sys.exit(f"model not found: {MODEL}")
@@ -135,7 +172,8 @@ def main():
     args.weight = float(pick(args.weight, "weight_kg", 75.0))
     args.ring = float(pick(args.ring, "ring_size", 10.0))
 
-    segs, n_runs = build_segments(db, args.since_cursor)
+    day_of = day_labeller(db, args.tz) if args.daily else None
+    segs, n_runs, seg_days = build_segments(db, args.since_cursor, day_of)
     if not segs:
         sys.exit(f"no full {SEG_LEN}-sample PPG segment available ({n_runs} measurement runs, all too short)")
     ppg = torch.tensor(np.stack(segs), dtype=torch.float32)  # [n, 1500]
@@ -155,14 +193,28 @@ def main():
     with torch.no_grad():
         cva, quality, raw_quality, pwv, seg_metrics = m(ppg, sampling_rates, timestamps, demo)
 
+        daily = []
+        for day in sorted({d for d in seg_days if d}):
+            idx = [i for i, d in enumerate(seg_days) if d == day]
+            if len(idx) < MIN_DAY_SEGMENTS:
+                continue
+            k = len(idx)
+            d_cva, _, _, d_pwv, _ = m(ppg[idx], sampling_rates[:k],
+                                      torch.arange(k, dtype=torch.float32), demo)
+            daily.append({"date": day, "vascular_age": round(d_cva.item(), 1),
+                          "pwv_ms": round(d_pwv.item(), 2), "segments": k})
+
     if args.json:
         import json
-        print(json.dumps({
+        out = {
             "segments": int(ppg.shape[0]), "measurements": n_runs,
             "vascular_age": round(cva.item(), 1), "chronological_age": args.age,
             "pwv_ms": round(pwv.item(), 2),
             "quality": round(quality.item()), "raw_quality": round(raw_quality.item(), 2),
-        }))
+        }
+        if args.daily:
+            out["daily"] = daily
+        print(json.dumps(out))
         return
 
     print(f"CVA (cardiovascular age) — {ppg.shape[0]} PPG segments from {n_runs} measurements")
@@ -170,6 +222,8 @@ def main():
     print(f"  vascular age : {cva.item():.1f} years   (anchored to input age; here {cva.item()-args.age:+.1f}y vs chronological)")
     print(f"  pulse-wave velocity: {pwv.item():.2f} m/s   (lower = less arterial stiffness)")
     print(f"  quality: {quality.item():.0f}  raw_quality: {raw_quality.item():.2f}")
+    for d in daily:
+        print(f"  {d['date']}: {d['vascular_age']:.1f} years  pwv {d['pwv_ms']:.2f} m/s  ({d['segments']} segments)")
 
 
 if __name__ == "__main__":

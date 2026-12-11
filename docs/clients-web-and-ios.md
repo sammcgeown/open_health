@@ -38,7 +38,8 @@ metric there once and both clients receive it in the JSON.
 | Feature | Web (`app.js`) | iOS (`OuraApp.swift`) | Data (JSON key) | Model |
 | --- | --- | --- | --- | --- |
 | Digest headline | `load()` digest | `RootView` digest | `digest` | — |
-| Vitals (HRV/RHR/temp/SpO₂) | `renderTiles` / `VitalCell`-like | `VitalCell` | `vitals`, `nights[]` | — |
+| Vitals (HRV/RHR/temp/SpO₂) | `renderTiles` / `VitalCell`-like | `VitalCell` | `vitals` (main sleeps ≥ 3 h only), `nights[]` | — |
+| **Vital history** (tap a vital: 1d = the latest night's own readings, 1w/1m/3m/6m/1y = one value per wake date from that morning's main sleep, missed days left as gaps, dashed reference line: baseline / target 85 % / healthy 95 % / your age) | HRV, resting HR, sleep efficiency, vascular age tiles + the Blood oxygen and Cardiovascular panels → `openMetric` (`metricDaily`, `metricChart`) | every `VitalCell` (HRV, heart rate, skin temp, blood O₂, sleep efficiency, vascular age) → `VitalTrendView` | `nights[].{hrv_ms,rhr,efficiency,spo2_mean,skin_temp,series_t}`, `cardio.daily` | CVA per day for vascular age |
 | **Unified day (night + activity)** | `renderDay`, `dayCard` | `TodayCard` | `nights[]`, `activity*` | — |
 | **Full-page sleep report** (polysomnograph + clinical metrics + interpretation) | `openDayPage`→`sleepSection` (`tlBox` lanes from `nights[].series_t`, `hypnoSvg`) | `DayReportView`→`SleepReport`, `Polysomnograph` (Reports.swift) | `nights[].{stages_full,series,metrics}` | SleepNet |
 | **Sleep debt** (14-day card + cumulative debt / total sleep detail) | `renderSleepDebt`→`openSleepDebt` | `SleepDebtCard`→`SleepDebtDetail` | `sleep_debt`, grouped by wake date including naps | SleepNet |
@@ -49,6 +50,7 @@ metric there once and both clients receive it in the JSON.
 | Stage breakdown | `stageBar` | `StageBreakdown` | `nights[].{deep,light,rem,wake}_pct` | SleepNet |
 | **Autonomic recovery by stage** (mean HR/HRV in deep/light/REM) | `sleepSection` autonomic grid | `SleepReport` `autonomicGrid` | `nights[].autonomic` | SleepNet (needs hypnogram) |
 | **Cardiovascular age** | `renderCardio` | Cardio section | `cardio` | CVA (web: Python · iOS: `CvaModel`) |
+| **Vascular age per day** (each local day's PPG alone, ≥ 4 segments; a measurement belongs to the day it started, dated by the ring clock) | `cardio.daily` from `run_cva_model.py --daily --tz` | `CvaModel.runDaily` → `cardio.daily`, cached per day (`cva-daily-model-cache.json`), recomputed only on a pass that read events | `cardio.daily[] {date, vascular_age, pwv_ms, segments}` | CVA (web `cva_1_3_0`, iOS `cva_2_1_0`, so the two can differ) |
 | **VO₂max estimate** | `renderCardio` | Fitness section | `fitness.vo2max` | — (Jackson, model-free) |
 | Movement ridge | `ridgeSvg` | `MovementRidge` | `activity_profile` | — (MET, model-free) |
 | **Activity sessions / workouts** | `openActDetail` (session) | workouts section | `activity` | AAD (web: Python · iOS: `ActivityModel`) |
@@ -200,8 +202,8 @@ has no `illness`) and the ring-clock warnings (`clock.warnings`). Still iOS-only
   SDNN. Reconciliation removes only this exporter's legacy `openoura.hrv.*` SDNN
   records, using existing authorization; it requests no new SDNN access.
 - **Sleep score + breathing rate** (`nights[].sleep_score`, `breath_rate`).
-- **Skin temperature / latest HR vitals and trend pages**, **hourly heart rate**
-  (`hourly_hr` is FFI-only; no `/api` endpoint yet).
+- **Skin temperature vital and its history**, **latest HR**, **hourly heart rate** in the
+  heart-rate history (`hourly_hr` is FFI-only; no `/api` endpoint yet).
 - **Symptom Radar details**: all four biomarkers with their personal band
   (`lower`/`upper`); the web lists only the flagged ones.
 

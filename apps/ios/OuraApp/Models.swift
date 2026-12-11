@@ -167,7 +167,13 @@ struct WorkoutSession: Identifiable, Codable {
     var dayLabel: String { String(start.prefix(10)) }      // YYYY-MM-DD
     var startHM: String { String(start.suffix(5)) }        // HH:MM
 }
-struct Cardio: Codable { var vascular_age: Double?; var chronological_age: Double?; var pwv_ms: Double?; var segments: Int? }
+struct Cardio: Codable {
+    var vascular_age: Double?; var chronological_age: Double?; var pwv_ms: Double?; var segments: Int?
+    /// One estimate per local day from that day's PPG alone (the vascular-age history).
+    var daily: [CardioDay]? = nil
+}
+// Same keys as the web's `cardio.daily` (tools/run_cva_model.py --daily).
+struct CardioDay: Codable { var date: String; var vascular_age: Double; var pwv_ms: Double?; var segments: Int? }
 struct Fitness: Codable { var vo2max: Double? }
 struct SleepDebtDay: Codable, Identifiable {
     var date: String
@@ -397,18 +403,14 @@ extension Summary {
         workouts.filter { $0.isWorkout >= 0.5 && $0.dayLabel == day }
     }
 
-    /// One value per wake-date (longest night wins), oldest first — feeds vital trend charts.
+    /// One value per wake date from that morning's main sleep — the night the day
+    /// report shows (`night(forDay:)`), so a vital and its history agree. Oldest first.
+    /// Same rule as the web dashboard's metricDaily().
     func nightlySeries(_ pick: (NightRow) -> Double?) -> [DatedVital] {
-        var byDay: [String: (dur: Double, value: Double)] = [:]
-        for night in nights {
-            guard let value = pick(night), value.isFinite else { continue }
-            guard let day = wakeYmd(night) ?? night.ymd else { continue }
-            let dur = night.in_bed_h ?? 0
-            if byDay[day] == nil || dur > byDay[day]!.dur {
-                byDay[day] = (dur, value)
-            }
+        Set(nights.compactMap { wakeYmd($0) }).sorted().compactMap { day in
+            guard let night = night(forDay: day), let value = pick(night), value.isFinite else { return nil }
+            return DatedVital(date: day, value: value)
         }
-        return byDay.keys.sorted().map { DatedVital(date: $0, value: byDay[$0]!.value) }
     }
 }
 
@@ -419,7 +421,7 @@ struct DatedVital: Identifiable {
 }
 
 enum VitalKind: String, Identifiable, CaseIterable {
-    case hrv, heartRate, temp, oxygen
+    case hrv, heartRate, temp, oxygen, efficiency, vascularAge
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -427,6 +429,8 @@ enum VitalKind: String, Identifiable, CaseIterable {
         case .heartRate: return "heart rate"
         case .temp: return "skin temp"
         case .oxygen: return "blood o₂"
+        case .efficiency: return "sleep efficiency"
+        case .vascularAge: return "vascular age"
         }
     }
     var unit: String {
@@ -434,7 +438,8 @@ enum VitalKind: String, Identifiable, CaseIterable {
         case .hrv: return "ms"
         case .heartRate: return "bpm"
         case .temp: return "°c"
-        case .oxygen: return "%"
+        case .oxygen, .efficiency: return "%"
+        case .vascularAge: return "yr"
         }
     }
     var caption: String {
@@ -443,10 +448,12 @@ enum VitalKind: String, Identifiable, CaseIterable {
         case .heartRate: return "Hour by hour from the beats the ring recorded, plus the nightly minimum resting rate"
         case .temp: return "Nightly skin temperature"
         case .oxygen: return "Nightly average blood oxygen"
+        case .efficiency: return "Time asleep as a share of time in bed, for each morning's main sleep"
+        case .vascularAge: return "Estimated each day from that day's pulse readings alone, so it moves more than the headline figure, which uses all of them"
         }
     }
     var decimals: Int {
-        switch self { case .temp: return 1; default: return 0 }
+        switch self { case .temp, .vascularAge: return 1; default: return 0 }
     }
     func series(in s: Summary) -> [DatedVital] {
         switch self {
@@ -454,19 +461,46 @@ enum VitalKind: String, Identifiable, CaseIterable {
         case .heartRate: return s.nightlySeries(\.rhr)
         case .temp: return s.nightlySeries(\.skin_temp)
         case .oxygen: return s.nightlySeries(\.spo2_mean)
+        case .efficiency: return s.nightlySeries(\.efficiency)
+        case .vascularAge:
+            return (s.cardio?.daily ?? []).filter { $0.vascular_age.isFinite }
+                .map { DatedVital(date: $0.date, value: $0.vascular_age) }
+                .sorted { $0.date < $1.date }
         }
     }
-    func baseline(in s: Summary) -> Double? {
+    /// The dashed line a reading is judged against: your baseline, a target, or your age.
+    func reference(in s: Summary) -> (value: Double, label: String)? {
         switch self {
-        case .hrv: return s.vitals.hrv.baseline
-        case .heartRate: return s.vitals.rhr.baseline
-        default: return nil
+        case .hrv: return s.vitals.hrv.baseline.map { ($0, "baseline") }
+        case .heartRate: return s.vitals.rhr.baseline.map { ($0, "baseline") }
+        case .efficiency: return (85, "target")
+        case .oxygen: return (95, "healthy")
+        case .vascularAge: return s.cardio?.chronological_age.map { ($0, "your age") }
+        case .temp: return nil
         }
     }
+    /// The night's own readings (`series_t`, [unix_s, value]) for the 1d view.
+    func lane(_ night: NightRow) -> [[Double]]? {
+        switch self {
+        case .hrv: return night.series_t?.hrv
+        case .heartRate: return night.series_t?.hr
+        case .temp: return night.series_t?.temp
+        case .oxygen: return night.series_t?.spo2
+        case .efficiency, .vascularAge: return nil
+        }
+    }
+    var laneTitle: String {
+        switch self {
+        case .heartRate: return "overnight heart rate"
+        default: return "overnight \(title)"
+        }
+    }
+    /// What one point is: a night's reading, or a day's estimate.
+    var countLabel: String { self == .vascularAge ? "days" : "nights" }
     var goodWhenPositive: Bool {
         switch self {
-        case .hrv, .oxygen: return true
-        case .heartRate, .temp: return false
+        case .hrv, .oxygen, .efficiency: return true
+        case .heartRate, .temp, .vascularAge: return false
         }
     }
 }

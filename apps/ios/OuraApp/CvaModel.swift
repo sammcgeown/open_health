@@ -59,6 +59,124 @@ enum CvaModel {
         return (result, nil)
     }
 
+    struct Day: Codable { let date: String; let vascularAge: Double; let pwv: Double; let segments: Int }
+    /// A day's estimate from fewer segments (≈30 s each) than this is noise, not a
+    /// reading. Same as MIN_DAY_SEGMENTS in tools/run_cva_model.py.
+    private static let minDaySegments = 4
+    /// How far back the history goes: the longest range the trend view offers.
+    private static let historyDays = 366
+
+    /// One estimate per local day from that day's PPG alone, for the vascular-age
+    /// history (tools/run_cva_model.py --daily on the web). A measurement belongs to
+    /// the day it started, dated with the shared ring clock; undated PPG belongs to no
+    /// day. A past day's segments don't change, so each day is cached under its own
+    /// fingerprint and only new or still-growing days run the model.
+    static func runDaily(sex: String, age: Double, heightM: Double, weightKg: Double, ringSize: Double,
+                         clock: EventStore.RingClock) -> (days: [Day], error: String?) {
+        guard let modelPath = Bundle.main.path(forResource: "cva_2_1_0", ofType: "ptl")
+        else { return ([], "cardiovascular model file missing from the app bundle") }
+        let sexVal: Float = sex.uppercased() == "F" ? -1 : (sex.uppercased() == "O" ? 0 : 1)
+        var demo: [Float] = [sexVal, Float(heightM), Float(age), Float(ringSize), Float(weightKg)]
+        let read = segmentsByDay(dbPath: DB.readPath(), clock: clock)
+        guard let byDay = read.byDay else { return ([], read.error) }
+
+        // Day labels depend on the timezone, so this file is keyed on it.
+        let key = ModelCacheStore.globalKey(profile: nil, timezone: true)
+        let cached: [String: FingerprintedEntry<Day>] = ModelCacheStore.load(ModelCacheStore.cvaDailyFile, globalKey: key)
+        var entries: [String: FingerprintedEntry<Day>] = [:]
+        var days: [Day] = []
+        var ran = 0
+        defer {
+            ModelCacheStore.save(ModelCacheStore.cvaDailyFile, globalKey: key, entries: entries)
+            dlog("models", "cva daily days=\(days.count) inferred=\(ran)")
+        }
+        for date in byDay.keys.sorted() {
+            guard !AnalysisRun.cancelled else { return (days, "analysis paused") }
+            guard var segments = byDay[date] else { continue }
+            let n = segments.count / SEG_LEN
+            guard n >= minDaySegments else { continue }
+            var fingerprint = FNV64(); fingerprint.combine(segments); fingerprint.combine(demo)
+            if let hit = cached[date], hit.fp == fingerprint.hex {
+                entries[date] = hit
+                days.append(hit.value)
+                continue
+            }
+            var vage = 0.0, pwv = 0.0
+            guard oura_cva(modelPath, &segments, Int32(n), &demo, &vage, &pwv) == 0 else { continue }
+            ran += 1
+            let day = Day(date: date, vascularAge: (vage * 10).rounded() / 10,
+                          pwv: (pwv * 100).rounded() / 100, segments: n)
+            entries[date] = FingerprintedEntry(fp: fingerprint.hex, value: day)
+            days.append(day)
+        }
+        return (days, nil)
+    }
+
+    /// Whole 1500-sample PPG segments grouped by the local day their measurement
+    /// started, decoded exactly as `selectedSegments` decodes them.
+    static func segmentsByDay(dbPath: String, clock: EventStore.RingClock) -> (byDay: [String: [Float]]?, error: String?) {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            let msg = db.map { String(cString: sqlite3_errmsg($0)) } ?? "open failed"
+            sqlite3_close(db)
+            return (nil, "couldn't open the database for CVA: \(msg)")
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 5000)
+
+        let dayFormat = DateFormatter()
+        dayFormat.locale = Locale(identifier: "en_US_POSIX")
+        dayFormat.timeZone = .current
+        dayFormat.dateFormat = "yyyy-MM-dd"
+        let oldest = dayFormat.string(from: Date().addingTimeInterval(-Double(historyDays) * 86_400))
+
+        var byDay: [String: [Float]] = [:]
+        var pending: [Float] = []
+        var accumulator: Int32 = 0
+        var previousTs: Int64?
+        var runDay: String?
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT ring_timestamp, captured_unix, body FROM events WHERE tag=129 AND body IS NOT NULL ORDER BY ring_timestamp", -1, &stmt, nil) == SQLITE_OK else {
+            return (nil, "CVA query failed: \(String(cString: sqlite3_errmsg(db)))")
+        }
+        defer { sqlite3_finalize(stmt) }
+        var rcStep = sqlite3_step(stmt)
+        while rcStep == SQLITE_ROW {
+            guard !AnalysisRun.cancelled else { return (nil, "analysis paused") }
+            let ts = sqlite3_column_int64(stmt, 0)
+            let capturedUnix = sqlite3_column_int64(stmt, 1)
+            let n = Int(sqlite3_column_bytes(stmt, 2))
+            if n > 0, let raw = sqlite3_column_blob(stmt, 2) {
+                // a new measurement: restart the decoder and date it from its first packet
+                if previousTs == nil || ts - previousTs! > GAP_DS {
+                    pending.removeAll(keepingCapacity: true); accumulator = 0
+                    runDay = clock.datedUnixSeconds(ts, capturedUnix: capturedUnix)
+                        .map { dayFormat.string(from: Date(timeIntervalSince1970: $0)) }
+                        .flatMap { $0 >= oldest ? $0 : nil }
+                }
+                previousTs = ts
+                let bytes = raw.assumingMemoryBound(to: UInt8.self)
+                var i = 0
+                while i < n {
+                    let b = bytes[i]
+                    if b == 0x80 && i + 3 < n {
+                        var absolute = Int32(bytes[i+1]) | (Int32(bytes[i+2]) << 8) | (Int32(bytes[i+3]) << 16)
+                        if absolute & 0x800000 != 0 { absolute -= 0x1000000 }
+                        accumulator = absolute; i += 4
+                    } else { accumulator &+= Int32(Int8(bitPattern: b)); i += 1 }
+                    pending.append(Float(accumulator))
+                    if pending.count == SEG_LEN {
+                        if let runDay { byDay[runDay, default: []].append(contentsOf: pending) }
+                        pending.removeAll(keepingCapacity: true)
+                    }
+                }
+            }
+            rcStep = sqlite3_step(stmt)
+        }
+        guard rcStep == SQLITE_DONE else { return (nil, "CVA read failed: sqlite=\(rcStep) extended=\(sqlite3_extended_errcode(db))") }
+        return (byDay, nil)
+    }
+
     private static func localDay() -> String {
         let c = Calendar.current.dateComponents([.year, .month, .day], from: Date())
         return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)

@@ -185,6 +185,9 @@ enum Core {
         var workouts: [WorkoutSession] = []
         var illness: IllnessResult?
         var sleepErr: String?, cvaErr: String?, actErr: String?, illErr: String?
+        // The ring clock from this pass's event read, when there was one: the per-day
+        // vascular-age history needs it to date each PPG measurement.
+        var passClock: EventStore.RingClock?
 
         var stageStarted = ProcessInfo.processInfo.systemUptime
         func stageFinished(_ stage: String) {
@@ -240,6 +243,7 @@ enum Core {
                 progress("Mapping ring clock")
                 let clock = EventStore.RingClock(events: events)
                 if events.error != nil || AnalysisRun.cancelled { return previous ?? base }
+                passClock = clock
                 let rSleep = sleepPending.isEmpty
                     ? (staged: [String: [Int]](), error: Optional<String>.none)
                     : SleepStaging.run(nights: sleepPending, events: events, clock: clock,
@@ -271,13 +275,30 @@ enum Core {
                                 ringSize: profile?.ring_size ?? 10)
         cva = rCva.result; cvaErr = rCva.error
         stageFinished("cva")
+        // Per-day history. Without a fresh event read the store is unchanged since the
+        // last complete pass, so that pass's history still holds.
+        var cvaDaily: [CardioDay]? = previous?.cardio?.daily
+        if let passClock, !AnalysisRun.cancelled {
+            progress("Analyzing cardiovascular history")
+            let rDaily = CvaModel.runDaily(sex: profile?.sex ?? "M", age: profile?.age ?? 30,
+                                           heightM: profile?.height_m ?? 1.78, weightKg: profile?.weight_kg ?? 75,
+                                           ringSize: profile?.ring_size ?? 10, clock: passClock)
+            if rDaily.error == nil {
+                cvaDaily = rDaily.days.map {
+                    CardioDay(date: $0.date, vascular_age: $0.vascularAge, pwv_ms: $0.pwv, segments: $0.segments)
+                }
+            } else if let error = rDaily.error {
+                dlog("models", "cva daily failed: \(error)")
+            }
+            stageFinished("cva-daily")
+        }
 
         // fold SleepNet's hypnogram + stage breakdown into each night, keyed by the exact
         // bedtime start and absolute epoch so rebooted counters cannot collide.
         applySleepStages(staged, to: &s)
         if let cva {
             s.cardio = Cardio(vascular_age: cva.vascularAge, chronological_age: profile?.age ?? 30,
-                              pwv_ms: cva.pwv, segments: cva.segments)
+                              pwv_ms: cva.pwv, segments: cva.segments, daily: cvaDaily)
         } else if cvaErr != nil {
             s.cardio = previous?.cardio
         }

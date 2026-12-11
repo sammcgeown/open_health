@@ -1043,6 +1043,12 @@ struct RootView: View {
         let latestOxygen = s.nights.first { $0.spo2_mean != nil }
         let recentTemperatures = Array(s.nights.compactMap(\.skin_temp).prefix(14).reversed())
         let recentOxygen = Array(s.nights.compactMap(\.spo2_mean).prefix(14).reversed())
+        // the latest main sleep, not a nap — the night the efficiency history uses
+        let latestEfficiency = s.nights.first {
+            ($0.in_bed_h ?? 0) >= Summary.mainSleepHours && $0.efficiency != nil
+        }
+        let recentEfficiency = Array(s.nightlySeries(\.efficiency).suffix(14).map(\.value))
+        let recentVascular = Array(VitalKind.vascularAge.series(in: s).suffix(14).map(\.value))
         let latestHR = s.vitals.hr
         ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
@@ -1117,6 +1123,19 @@ struct RootView: View {
                                       series: recentOxygen,
                                       detail: latestOxygen.map { latestLabel(date: s.wakeYmd($0)) },
                                       action: { vital = .oxygen })
+                        }
+                        HStack(alignment: .top, spacing: 24) {
+                            VitalCell(tag: "sleep efficiency", value: f(latestEfficiency?.efficiency), unit: "%",
+                                      series: recentEfficiency,
+                                      detail: latestEfficiency.map { latestLabel(date: s.wakeYmd($0)) },
+                                      action: { vital = .efficiency })
+                            VitalCell(tag: "vascular age",
+                                      value: s.cardio?.vascular_age.map { String(format: "%.1f", $0) } ?? "–",
+                                      unit: "yr",
+                                      series: recentVascular,
+                                      deltaGoodWhenPositive: false,
+                                      detail: s.cardio?.chronological_age.map { "your age \(Int($0))" },
+                                      action: { vital = .vascularAge })
                         }
 
                         if let debt = s.sleepDebt {
