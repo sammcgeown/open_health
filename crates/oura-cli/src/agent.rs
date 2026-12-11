@@ -127,6 +127,8 @@ pub struct AgentOpts {
     pub sync_timeout: Duration,
     /// Run the Bluetooth sync before each push (off with --no-sync).
     pub sync: bool,
+    /// Notify below this battery percent (None: off).
+    pub battery_alert: Option<u8>,
     /// One cycle, then exit (non-zero if a step failed).
     pub once: bool,
 }
@@ -154,7 +156,10 @@ pub async fn run(opts: AgentOpts) -> Result<()> {
     );
 
     let opts = Arc::new(opts);
-    let ble = Arc::new(tokio::sync::Mutex::new(Ring::default()));
+    let ble = Arc::new(tokio::sync::Mutex::new(Ring {
+        last_scheduled: None,
+        battery: opts.battery_alert.map(crate::battery::Alert::new),
+    }));
     // commands from the dashboard (remote mode); not for a one-shot run
     let commands = (!opts.once).then(|| tokio::spawn(command_loop(opts.clone(), ble.clone())));
     let result = scheduled_loop(&opts, &ble).await;
@@ -174,6 +179,36 @@ struct Ring {
     /// When the last scheduled cycle finished, and what it did. A Sync command that
     /// had to wait for that cycle reports it instead of syncing again straight after.
     last_scheduled: Option<(Instant, Outcome)>,
+    /// The low-battery alert's state across syncs (None: alerts off).
+    battery: Option<crate::battery::Alert>,
+}
+
+impl Ring {
+    /// After a sync: notify if the newest battery reading has dropped below the
+    /// threshold (once per discharge; see `battery::Alert`).
+    fn check_battery(&mut self, db: &Path) {
+        let Some(alert) = self.battery.as_mut() else { return };
+        let reading = match crate::battery::latest(db) {
+            Ok(Some(r)) => r,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!("battery check skipped: {e:#}");
+                return;
+            }
+        };
+        if !alert.observe(reading.pct) {
+            return;
+        }
+        tracing::warn!(
+            "ring battery {}% is below {}%: notifying",
+            reading.pct,
+            alert.threshold()
+        );
+        let (title, body) = crate::battery::message(reading.pct);
+        if let Err(e) = crate::battery::notify(&title, &body) {
+            tracing::warn!("couldn't post the battery notification: {e:#}");
+        }
+    }
 }
 
 impl Ring {
@@ -194,6 +229,7 @@ async fn scheduled_loop(opts: &AgentOpts, ble: &RingLock) -> Result<()> {
             outcome = async {
                 let mut ring = ble.lock().await;
                 let outcome = cycle(opts).await;
+                ring.check_battery(&opts.db);
                 ring.last_scheduled = Some((Instant::now(), outcome.clone()));
                 outcome
             } => outcome,
@@ -429,7 +465,7 @@ async fn run_command(opts: &AgentOpts, ble: &RingLock, cmd: &Value) -> Outcome {
     match cmd["kind"].as_str() {
         Some("sync") => {
             let arrived = Instant::now();
-            let ring = ble.lock().await;
+            let mut ring = ble.lock().await;
             // A scheduled sync was already under way (or began while this waited):
             // its result is as fresh as a second sync would be, so report it rather
             // than holding the ring for another full sync.
@@ -437,7 +473,9 @@ async fn run_command(opts: &AgentOpts, ble: &RingLock, cmd: &Value) -> Outcome {
                 tracing::info!("sync command joined the scheduled sync that was in progress");
                 return joined(outcome);
             }
-            cycle(opts).await
+            let outcome = cycle(opts).await;
+            ring.check_battery(&opts.db);
+            outcome
         }
         Some("feature") => {
             let feature = cmd["feature"].as_str().unwrap_or("").to_string();

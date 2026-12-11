@@ -56,6 +56,7 @@ metric there once and both clients receive it in the JSON.
 | Previous days browser | `openDaysBrowser` → `openDayPage` | `AllDaysView` → `DayDetailView` | day keys | — |
 | Device & data health | `renderDevice` | device section | `device`, `streams` | — |
 | **Battery history** (level over the days with readings; charging runs drawn apart) | `renderDevice`→`batteryChart` | — | `device.battery_history` (`[unix, percent]`, 14 days) | — |
+| **Low battery alert** (once per discharge below a threshold, default 20 %; re-armed by a reading 10 points above it, i.e. charged) | `checkBattery` banner + browser `Notification`, polls `GET /api/battery` every 5 min; threshold in the profile dialog (localStorage) | `BatteryAlert` (ProfileSettings.swift) local notification via UserNotifications after each new summary; toggle + threshold in Profile | `device.battery_pct` (iOS) · `GET /api/battery` (web, newest reading) | — |
 
 ## The day is one unit — pair night + activity by *wake date*
 

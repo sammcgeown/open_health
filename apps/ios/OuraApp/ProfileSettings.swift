@@ -1,5 +1,6 @@
 import SwiftUI
 import HealthKit
+import UserNotifications
 
 private struct EditableProfile {
     var sex: String
@@ -98,6 +99,7 @@ struct ProfileSettingsView: View {
     @State private var importing = false
     @State private var message: String?
     @ObservedObject private var health = HealthExport.shared
+    @ObservedObject private var battery = BatteryAlert.shared
     let onSaved: () -> Void
 
     init(profile: Profile?, onSaved: @escaping () -> Void) {
@@ -173,6 +175,25 @@ struct ProfileSettingsView: View {
                 } footer: {
                     Text("Exports workouts (and removes ones the ring no longer detects), sleep stages, heart rate, HRV, resting HR, steps, active calories, and distance. Data stays on this iPhone.")
                 }
+
+                Section {
+                    Toggle("Notify when the battery is low", isOn: Binding(
+                        get: { battery.enabled },
+                        set: { battery.setEnabled($0) }
+                    ))
+                    if battery.enabled {
+                        Stepper(value: $battery.threshold, in: 5...50, step: 5) {
+                            Text("Below \(battery.threshold)%")
+                        }
+                    }
+                    if !battery.status.isEmpty {
+                        Text(battery.status).font(.footnote).foregroundStyle(Obs.ink2)
+                    }
+                } header: {
+                    Text("Ring battery")
+                } footer: {
+                    Text("Once per charge, when a sync brings a reading below the level. The Mac agent and the web dashboard use the same rule.")
+                }
             }
             .scrollContentBackground(.hidden)
             .background(Obs.canvas.ignoresSafeArea())
@@ -191,5 +212,89 @@ struct ProfileSettingsView: View {
                 }
             }
         }
+    }
+}
+
+/// Low ring battery: a local notification once the newest reading drops below the
+/// threshold, then quiet until a reading `rearmMargin` above it shows the ring was
+/// charged. The same rule as `oura agent` and the web dashboard
+/// (crates/oura-cli/src/battery.rs); defaults 20 % and 10 points there too.
+final class BatteryAlert: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
+    static let shared = BatteryAlert()
+    static let defaultThreshold = 20
+    static let rearmMargin = 10
+    private static let enabledKey = "battery.alert.enabled"
+    private static let thresholdKey = "battery.alert.pct"
+    private static let armedKey = "battery.alert.armed"
+
+    @Published var enabled: Bool {
+        didSet { UserDefaults.standard.set(enabled, forKey: Self.enabledKey) }
+    }
+    /// A new threshold gets a fresh alert.
+    @Published var threshold: Int {
+        didSet {
+            UserDefaults.standard.set(threshold, forKey: Self.thresholdKey)
+            armed = true
+        }
+    }
+    @Published var status: String = ""
+
+    private var armed: Bool {
+        get { UserDefaults.standard.object(forKey: Self.armedKey) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: Self.armedKey) }
+    }
+
+    private override init() {
+        let defaults = UserDefaults.standard
+        enabled = defaults.object(forKey: Self.enabledKey) as? Bool ?? true
+        let saved = defaults.integer(forKey: Self.thresholdKey)
+        threshold = saved > 0 ? saved : Self.defaultThreshold
+        super.init()
+        // show the banner even while the app is open (it usually is, after a sync)
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    func setEnabled(_ on: Bool) {
+        enabled = on
+        status = ""
+        guard on else { return }
+        armed = true
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            DispatchQueue.main.async {
+                self.status = granted ? "" : "Notifications are off for this app in Settings › Notifications."
+            }
+        }
+    }
+
+    /// After a new summary: notify if the battery has dropped below the threshold.
+    func check(_ summary: Summary) {
+        guard enabled, let pct = summary.device?.battery_pct else { return }
+        if pct < threshold {
+            guard armed else { return }
+            armed = false
+            post(pct)
+        } else if pct >= threshold + Self.rearmMargin {
+            armed = true
+        }
+    }
+
+    private func post(_ pct: Int) {
+        let center = UNUserNotificationCenter.current()
+        // asks the first time; afterwards it just reports the current setting
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Ring battery low: \(pct)%"
+            content.body = "Charge your Oura ring soon so it keeps tracking."
+            content.sound = .default
+            // one identifier: a new alert replaces the last instead of stacking
+            center.add(UNNotificationRequest(identifier: "oura.battery.low", content: content, trigger: nil))
+        }
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list, .sound])
     }
 }

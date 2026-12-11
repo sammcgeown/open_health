@@ -31,8 +31,8 @@ pub const MAX_WAIT: Duration = Duration::from_secs(25);
 /// A command nobody picked up in this long fails instead of firing later.
 const PENDING_TTL: Duration = Duration::from_secs(5 * 60);
 /// A claimed command with no result after this long failed on the Mac (a sync is
-/// killed at 15 min; then it pushes).
-const CLAIMED_TTL: Duration = Duration::from_secs(25 * 60);
+/// stopped after 1 h at most — `sync_runner::SYNC_MAX_DURATION` — then it pushes).
+const CLAIMED_TTL: Duration = Duration::from_secs(75 * 60);
 /// Finished commands are kept this long for the browser to read.
 const DONE_TTL: Duration = Duration::from_secs(10 * 60);
 /// Guard against a runaway client filling memory.

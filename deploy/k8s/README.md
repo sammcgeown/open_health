@@ -158,6 +158,12 @@ deploy/macos/install-agent.sh --uninstall
   run on the wall clock, so a Mac waking from sleep catches up straight away.
 - If you click Sync on a local `oura dashboard` while the agent is mid-sync, one of
   the two misses the ring and retries on its next run.
+- After each sync the agent posts a macOS notification if the ring battery reads below
+  20 % (`--battery-alert PCT` on the agent or the installer; 0 turns it off). It
+  alerts once, then again only after the ring has been charged. The notification
+  goes through `osascript`, so macOS lists it under Script Editor; allow it there
+  if it doesn't appear. The dashboard shows a banner too (threshold in its profile
+  dialog).
 - Between cycles the agent long-polls the server for commands. That's how the
   dashboard's **Sync** button and **capability toggles** work in remote mode: the
   server queues the click, the agent runs it against the ring (a Sync is sync → push),

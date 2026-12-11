@@ -565,6 +565,7 @@ fn router(state: AppState) -> Router {
             get(|| async { resp(StatusCode::OK, "text/plain; charset=utf-8", b"ok".to_vec()) }),
         )
         .route("/api/config", get(api_config))
+        .route("/api/battery", get(api_battery))
         .route("/api/summary", get(api_summary))
         .route("/api/hourly-hr", get(api_hourly_hr))
         .route("/api/research-export", get(api_research_export))
@@ -1248,6 +1249,22 @@ async fn api_config(State(st): State<AppState>) -> Response {
         "ring_key": remote.is_none(),
         "agent": remote.map(|q| q.agent_status()),
     }))
+}
+
+/// The newest ring battery reading, for the page's low-battery banner and browser
+/// notification (polled; far cheaper than rebuilding the summary). The threshold and
+/// the once-per-discharge rule live in the page, per browser — see battery.rs.
+async fn api_battery(State(st): State<AppState>) -> Response {
+    let db = st.db.clone();
+    match tokio::task::spawn_blocking(move || crate::battery::latest(&db)).await {
+        Ok(Ok(reading)) => json_resp(&json!({
+            "reading": reading,
+            "default_alert_pct": crate::battery::DEFAULT_ALERT_PCT,
+            "rearm_margin_pct": crate::battery::REARM_MARGIN_PCT,
+        })),
+        Ok(Err(e)) => json_resp(&json!({ "reading": null, "error": format!("{e:#}") })),
+        Err(e) => json_resp(&json!({ "reading": null, "error": e.to_string() })),
+    }
 }
 
 // ── remote mode: commands for the Mac agent — see commands.rs ─────────────────

@@ -31,6 +31,7 @@ mod motion_server;
 mod pyrunner;
 mod sync_runner;
 mod agent;
+mod battery;
 #[cfg(feature = "ble")]
 mod viz;
 
@@ -400,6 +401,11 @@ enum Command {
         /// Push only; don't touch Bluetooth (e.g. while another tool owns the ring).
         #[arg(long)]
         no_sync: bool,
+        /// Post a macOS notification when the ring battery reads below this percent
+        /// (once, until it has been charged). 0 turns it off.
+        #[arg(long, value_name = "PCT", default_value_t = battery::DEFAULT_ALERT_PCT,
+              value_parser = clap::value_parser!(u8).range(0..=100))]
+        battery_alert: u8,
         /// Run one sync → push cycle and exit (non-zero if a step failed).
         #[arg(long)]
         once: bool,
@@ -728,6 +734,7 @@ async fn main() -> Result<()> {
             interval,
             sync_timeout,
             no_sync,
+            battery_alert,
             once,
         } => {
             agent::run(agent::AgentOpts {
@@ -739,6 +746,7 @@ async fn main() -> Result<()> {
                 interval: *interval,
                 sync_timeout: *sync_timeout,
                 sync: !*no_sync,
+                battery_alert: (*battery_alert > 0).then_some(*battery_alert),
                 once: *once,
             })
             .await
@@ -1870,11 +1878,21 @@ mod tests {
             "oura", "agent", "--server", "https://h", "--token-file", "t", "--interval", "1h",
         ])
         .unwrap();
-        let Command::Agent { interval, sync_timeout, no_sync, once, .. } = cli.command else {
+        let Command::Agent { interval, sync_timeout, no_sync, once, battery_alert, .. } =
+            cli.command
+        else {
             panic!("wrong command")
         };
         assert_eq!(interval.as_secs(), 3600);
         assert_eq!(sync_timeout.as_secs(), 300);
+        assert_eq!(battery_alert, 20);
+        let agent = |extra: &[&str]| {
+            let mut args = vec!["oura", "agent", "--server", "https://h", "--token-file", "t"];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+        assert!(agent(&["--battery-alert", "0"]).is_ok(), "0 turns it off");
+        assert!(agent(&["--battery-alert", "101"]).is_err());
         assert!(!no_sync && !once);
         assert!(Cli::try_parse_from([
             "oura", "agent", "--server", "https://h", "--token-file", "t", "--token-keychain", "k",

@@ -77,7 +77,7 @@ const ago = (s) => (s < 120 ? `${s} s ago` : s < 7200 ? `${Math.round(s / 60)} m
 // Any other reply (local mode, or an error) is already the answer.
 async function awaitCommand(j, onState) {
   if (!j || !j.queued) return j;
-  const until = Date.now() + 30 * 60 * 1000; // the agent kills a sync at 15 min
+  const until = Date.now() + 80 * 60 * 1000; // a sync may run up to 1 h, then it pushes
   while (Date.now() < until) {
     await new Promise((res) => setTimeout(res, 2000));
     let s;
@@ -2068,7 +2068,7 @@ function renderActions(d) {
   const b = $("batt");
   if (dev.battery_pct != null) {
     b.innerHTML = icon("battery-high") + `<span>${dev.battery_pct}%</span>`;
-    b.classList.toggle("low", dev.battery_pct < 20);
+    b.classList.toggle("low", dev.battery_pct < (batteryAlertPct() || 20));
     b.hidden = false;
     let title = `Ring battery ${dev.battery_pct}%`;
     if (dev.battery_v) title += ` · ${dev.battery_v} V`;
@@ -2081,6 +2081,74 @@ function renderActions(d) {
   $("foot-meta").textContent = `${dev.nights || 0} nights · ${(dev.total_events || 0).toLocaleString()} events`;
 }
 
+// ── low ring battery: banner + browser notification ────────────────────────
+// Same rule as `oura agent` and the iOS app (crates/oura-cli/src/battery.rs): alert
+// once when the newest reading is below the threshold, then stay quiet until a
+// reading REARM above it shows the ring was charged. Threshold and state are per
+// browser (localStorage); GET /api/battery is cheap, so it is polled.
+const BATT_KEY = "oura.battery.alertPct";
+const BATT_ARMED_KEY = "oura.battery.armed";
+let BATT_DEFAULT = 20;
+let BATT_REARM = 10;
+function batteryAlertPct() {
+  const v = localStorage.getItem(BATT_KEY);
+  const n = v == null ? BATT_DEFAULT : Number(v);
+  return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : BATT_DEFAULT;
+}
+const canNotify = () => "Notification" in window && window.isSecureContext;
+
+async function checkBattery() {
+  let j;
+  try {
+    j = await (await getDash("/api/battery")).json();
+  } catch {
+    return; // offline: keep whatever the banner shows
+  }
+  if (Number.isFinite(j.default_alert_pct)) BATT_DEFAULT = j.default_alert_pct;
+  if (Number.isFinite(j.rearm_margin_pct)) BATT_REARM = j.rearm_margin_pct;
+  const banner = $("batt-alert");
+  const reading = j.reading;
+  const limit = batteryAlertPct();
+  const low = !!(reading && limit > 0 && reading.pct < limit);
+  banner.hidden = !low;
+  if (!reading || limit === 0) return;
+  if (low) {
+    const age = Math.max(0, Math.round(Date.now() / 1000 - reading.captured_unix));
+    banner.innerHTML = icon("battery-high") +
+      `<span><b>Ring battery ${reading.pct}%</b> · charge it soon so it keeps tracking.` +
+      ` <span class="batt-alert-age">Synced ${esc(ago(age))}</span></span>`;
+    if (localStorage.getItem(BATT_ARMED_KEY) !== "0") {
+      localStorage.setItem(BATT_ARMED_KEY, "0");
+      if (canNotify() && Notification.permission === "granted") {
+        new Notification(`Ring battery low: ${reading.pct}%`, {
+          body: "Charge your Oura ring soon so it keeps tracking.",
+          tag: "oura-battery", // replaces, never stacks
+        });
+      }
+    }
+  } else if (reading.pct >= limit + BATT_REARM) {
+    localStorage.setItem(BATT_ARMED_KEY, "1");
+  }
+}
+
+function renderBatterySettings() {
+  $("f-batt").value = batteryAlertPct();
+  const btn = $("f-batt-notify");
+  const state = $("f-batt-state");
+  if (!canNotify()) {
+    btn.hidden = true;
+    state.textContent = window.isSecureContext
+      ? "This browser can't show notifications; the banner still appears."
+      : "Browser notifications need HTTPS; the banner still appears.";
+    return;
+  }
+  const p = Notification.permission;
+  btn.hidden = p !== "default";
+  state.textContent = p === "granted" ? "Browser notifications are on."
+    : p === "denied" ? "Notifications are blocked for this site in your browser settings."
+    : "";
+}
+
 // ── profile dialog ──────────────────────────────────────────
 function openProfile() {
   const p = CURRENT_PROFILE || {};
@@ -2088,6 +2156,7 @@ function openProfile() {
   $("f-age").value = p.age ?? 30;
   $("f-height").value = p.height_m ?? 1.78;
   $("f-weight").value = p.weight_kg ?? 75;
+  renderBatterySettings();
   $("profile-dialog").showModal();
 }
 async function saveProfile(e) {
@@ -2452,6 +2521,19 @@ $("profile-btn").addEventListener("click", openProfile);
 $("profile-form").addEventListener("submit", saveProfile);
 $("profile-cancel").addEventListener("click", () => $("profile-dialog").close());
 loadConfig().finally(load);
+checkBattery();
+setInterval(checkBattery, 5 * 60 * 1000);
+$("f-batt").addEventListener("change", () => {
+  const n = Math.max(0, Math.min(100, Math.round(Number($("f-batt").value) || 0)));
+  localStorage.setItem(BATT_KEY, String(n));
+  localStorage.setItem(BATT_ARMED_KEY, "1"); // a new threshold gets a fresh alert
+  $("f-batt").value = n;
+  checkBattery();
+});
+$("f-batt-notify").addEventListener("click", async () => {
+  if (canNotify()) await Notification.requestPermission();
+  renderBatterySettings();
+});
 // remote: keep the Sync button's "Mac agent offline" state current
 setInterval(() => { if (isRemote() && !document.hidden) loadConfig(); }, 60000);
 

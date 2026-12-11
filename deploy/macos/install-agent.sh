@@ -3,7 +3,8 @@
 # Bluetooth into the local DB and pushes new rows to the k8s dashboard.
 #
 #   deploy/macos/install-agent.sh --server https://health.example.com \
-#       --token-file ~/.config/open-health/ingest.token [--db data/oura.db] [--interval 15m]
+#       --token-file ~/.config/open-health/ingest.token [--db data/oura.db] [--interval 15m] \
+#       [--battery-alert 20]       # notify below this ring battery %, 0 = off
 #   deploy/macos/install-agent.sh --server … --token-keychain open-health-ingest
 #   deploy/macos/install-agent.sh --dry-run …     # print the plist, change nothing
 #   deploy/macos/install-agent.sh --uninstall
@@ -21,7 +22,7 @@ plist="$HOME/Library/LaunchAgents/$label.plist"
 logdir="$HOME/Library/Logs/open-health"
 domain="gui/$(id -u)"
 
-server="" token_file="" token_keychain="" interval=15m dry_run=0
+server="" token_file="" token_keychain="" interval=15m battery_alert=20 dry_run=0
 db=${OURA_DB_FILE:-$repo/data/oura.db}
 bin=$repo/target/release/oura
 
@@ -36,6 +37,7 @@ while (($#)); do
     --token-keychain) token_keychain=$2; shift 2 ;;
     --db) db=$2; shift 2 ;;
     --interval) interval=$2; shift 2 ;;
+    --battery-alert) battery_alert=$2; shift 2 ;;
     --bin) bin=$2; shift 2 ;;
     --dry-run) dry_run=1; shift ;;
     --uninstall)
@@ -72,7 +74,9 @@ else
 fi
 
 installed="$support/oura"
-args=("$installed" --db "$db" agent --server "$server" "${token_args[@]}" --interval "$interval")
+[[ $battery_alert =~ ^[0-9]+$ ]] && ((battery_alert <= 100)) || die "--battery-alert must be 0-100"
+args=("$installed" --db "$db" agent --server "$server" "${token_args[@]}" --interval "$interval" \
+  --battery-alert "$battery_alert")
 program_xml=$(for a in "${args[@]}"; do printf '    <string>%s</string>\n' "$(xml "$a")"; done)
 
 render() {

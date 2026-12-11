@@ -41,6 +41,8 @@
       </div>
     </header>
 
+    <div id="batt-alert" class="batt-alert" role="status" hidden></div>
+
     <section class="brief" aria-labelledby="brief-label">
       <span id="brief-label" class="brief-label">Latest interpretation</span>
       <p id="digest" class="digest skeleton skeleton-text">&nbsp;</p>
@@ -164,6 +166,15 @@
       <div class="field-row">
         <div class="field"><label for="f-height">Height (m)</label><input id="f-height" name="height_m" type="number" min="1" max="2.3" step="0.01" /></div>
         <div class="field"><label for="f-weight">Weight (kg)</label><input id="f-weight" name="weight_kg" type="number" min="20" max="250" step="1" /></div>
+      </div>
+      <h3 class="dialog-section">Ring battery alert</h3>
+      <p class="dialog-sub">Warn when the ring's battery drops below this level: a banner here, and a browser notification if you allow it. Once per charge. 0 turns it off. Saved in this browser.</p>
+      <div class="field-row">
+        <div class="field"><label for="f-batt">Alert below (%)</label><input id="f-batt" type="number" min="0" max="100" step="5" /></div>
+        <div class="field batt-notify">
+          <button type="button" id="f-batt-notify" class="btn-text" hidden>Allow notifications</button>
+          <span id="f-batt-state" class="batt-notify-state"></span>
+        </div>
       </div>
       <div class="dialog-actions">
         <button type="button" id="profile-cancel" class="btn-text">Cancel</button>
