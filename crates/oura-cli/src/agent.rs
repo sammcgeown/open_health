@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -154,7 +154,7 @@ pub async fn run(opts: AgentOpts) -> Result<()> {
     );
 
     let opts = Arc::new(opts);
-    let ble = Arc::new(tokio::sync::Mutex::new(()));
+    let ble = Arc::new(tokio::sync::Mutex::new(Ring::default()));
     // commands from the dashboard (remote mode); not for a one-shot run
     let commands = (!opts.once).then(|| tokio::spawn(command_loop(opts.clone(), ble.clone())));
     let result = scheduled_loop(&opts, &ble).await;
@@ -164,13 +164,38 @@ pub async fn run(opts: AgentOpts) -> Result<()> {
     result
 }
 
-async fn scheduled_loop(opts: &AgentOpts, ble: &tokio::sync::Mutex<()>) -> Result<()> {
+/// Held while anything uses Bluetooth, so a dashboard command and a scheduled cycle
+/// never talk to the ring at once.
+type RingLock = tokio::sync::Mutex<Ring>;
+
+/// State kept under the Bluetooth lock.
+#[derive(Default)]
+struct Ring {
+    /// When the last scheduled cycle finished, and what it did. A Sync command that
+    /// had to wait for that cycle reports it instead of syncing again straight after.
+    last_scheduled: Option<(Instant, Outcome)>,
+}
+
+impl Ring {
+    /// The outcome of a scheduled cycle that finished after `arrived`: one that was
+    /// running when the command came in, or started while it waited for the lock.
+    fn finished_since(&self, arrived: Instant) -> Option<&Outcome> {
+        self.last_scheduled
+            .as_ref()
+            .filter(|(finished, _)| *finished >= arrived)
+            .map(|(_, outcome)| outcome)
+    }
+}
+
+async fn scheduled_loop(opts: &AgentOpts, ble: &RingLock) -> Result<()> {
     loop {
         let started = SystemTime::now();
         let outcome = tokio::select! {
             outcome = async {
-                let _ring = ble.lock().await;
-                cycle(opts).await
+                let mut ring = ble.lock().await;
+                let outcome = cycle(opts).await;
+                ring.last_scheduled = Some((Instant::now(), outcome.clone()));
+                outcome
             } => outcome,
             _ = shutdown_signal() => {
                 tracing::info!("agent stopping");
@@ -193,6 +218,7 @@ async fn scheduled_loop(opts: &AgentOpts, ble: &tokio::sync::Mutex<()>) -> Resul
 
 /// What a cycle did: whether every step worked, and a one-line summary for the
 /// dashboard when the cycle was a Sync command.
+#[derive(Clone, Debug, PartialEq)]
 struct Outcome {
     ok: bool,
     message: String,
@@ -282,7 +308,7 @@ const POLL_WAIT_S: u64 = 25;
 /// Long-poll the server for commands until the task is aborted. Quiet when the
 /// server doesn't offer commands (local mode or an older server): it checks again
 /// every 5 min. Connection failures are logged once, then again on recovery.
-async fn command_loop(opts: Arc<AgentOpts>, ble: Arc<tokio::sync::Mutex<()>>) {
+async fn command_loop(opts: Arc<AgentOpts>, ble: Arc<RingLock>) {
     let base = opts.server.trim_end_matches('/').to_string();
     let http = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
@@ -398,11 +424,19 @@ fn report_result(
 }
 
 /// Run one command under the Bluetooth lock (after any scheduled cycle finishes).
-async fn run_command(opts: &AgentOpts, ble: &tokio::sync::Mutex<()>, cmd: &Value) -> Outcome {
+async fn run_command(opts: &AgentOpts, ble: &RingLock, cmd: &Value) -> Outcome {
     let fail = |message: String| Outcome { ok: false, message };
     match cmd["kind"].as_str() {
         Some("sync") => {
-            let _ring = ble.lock().await;
+            let arrived = Instant::now();
+            let ring = ble.lock().await;
+            // A scheduled sync was already under way (or began while this waited):
+            // its result is as fresh as a second sync would be, so report it rather
+            // than holding the ring for another full sync.
+            if let Some(outcome) = ring.finished_since(arrived) {
+                tracing::info!("sync command joined the scheduled sync that was in progress");
+                return joined(outcome);
+            }
             cycle(opts).await
         }
         Some("feature") => {
@@ -432,6 +466,14 @@ async fn run_command(opts: &AgentOpts, ble: &tokio::sync::Mutex<()>, cmd: &Value
         other => fail(format!(
             "This agent doesn't know the command {other:?}; upgrade `oura` on the Mac."
         )),
+    }
+}
+
+/// A Sync command's result when it reused the scheduled cycle's.
+fn joined(outcome: &Outcome) -> Outcome {
+    Outcome {
+        ok: outcome.ok,
+        message: format!("A scheduled sync was already running. {}", outcome.message),
     }
 }
 
@@ -489,6 +531,31 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sync_command_reuses_only_a_scheduled_cycle_that_finished_after_it_arrived() {
+        let outcome = Outcome {
+            ok: false,
+            message: "Sync failed: timed out".into(),
+        };
+        let before = Instant::now();
+        let mut ring = Ring::default();
+        assert_eq!(ring.finished_since(before), None);
+
+        ring.last_scheduled = Some((Instant::now(), outcome.clone()));
+        assert_eq!(ring.finished_since(before), Some(&outcome));
+
+        // a cycle that finished before the command arrived is stale: sync again
+        let later = Instant::now() + Duration::from_millis(1);
+        assert_eq!(ring.finished_since(later), None);
+
+        let j = joined(&outcome);
+        assert!(!j.ok);
+        assert!(j
+            .message
+            .starts_with("A scheduled sync was already running."));
+        assert!(j.message.ends_with("Sync failed: timed out"));
+    }
 
     #[test]
     fn intervals_parse() {

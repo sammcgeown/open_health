@@ -278,7 +278,8 @@ Both read from local directories (`OURA_BLOOD_FILES`, `OURA_DNA_FILES`), and
      command. Offline clicks are refused (the button says "Mac offline") rather than
      queued for later.
    - `oura agent` long-polls (25 s) beside its schedule, sharing one Bluetooth lock
-     with it. It re-checks feature requests against `sync_runner::FEATURES`. A
+     with it. A Sync click that arrives during a scheduled sync waits for it and
+     reports its result instead of syncing a second time. It re-checks feature requests against `sync_runner::FEATURES`. A
      successful toggle is mirrored into the server's `feature_modes.json`.
    - `GET /api/config` tells the page the mode, the optional pages and the agent's
      state. Remote mode hides live HR and the ring-key tools (those routes don't
