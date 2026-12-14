@@ -21,7 +21,6 @@ on:
       - Cargo.toml
       - Cargo.lock
       - crates/**
-      - vendor/**
       - dashboard/web/**
       - tools/**
       - apps/ios/OuraApp/NssaOps.*
@@ -37,7 +36,6 @@ on:
       - Cargo.toml
       - Cargo.lock
       - crates/**
-      - vendor/**
       - dashboard/web/**
       - tools/**
       - apps/ios/OuraApp/NssaOps.*

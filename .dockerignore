@@ -7,7 +7,6 @@
 !Cargo.toml
 !Cargo.lock
 !crates/
-!vendor/
 !dashboard/web/
 !tools/
 !dna/catalog.json

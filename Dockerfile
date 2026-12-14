@@ -20,7 +20,6 @@ ARG CARGO_PROFILE_RELEASE_LTO=true
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
-COPY vendor vendor
 # include_str!'d into the binary as the fallback when dashboard/web/ isn't on disk
 COPY dashboard/web dashboard/web
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
