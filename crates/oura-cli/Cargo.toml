@@ -11,12 +11,12 @@ name = "oura"
 path = "src/main.rs"
 
 [dependencies]
-oura-protocol = { git = "https://github.com/Th0rgal/open_oura", rev = "4f7957d3304c4084f0e1e703f3d84606bf10b781" }
+oura-protocol = { git = "https://github.com/Th0rgal/open_oura", rev = "ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f" }
 # Bluetooth transport (btleplug). Optional + behind the default `ble` feature so the
 # k8s dashboard image can build with --no-default-features and no Bluetooth/dbus
 # stack. See docs/kubernetes-deployment.md (Component 4).
-oura-link = { git = "https://github.com/Th0rgal/open_oura", rev = "4f7957d3304c4084f0e1e703f3d84606bf10b781", optional = true }
-oura-store = { git = "https://github.com/Th0rgal/open_oura", rev = "4f7957d3304c4084f0e1e703f3d84606bf10b781" }
+oura-link = { git = "https://github.com/Th0rgal/open_oura", rev = "ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f", optional = true }
+oura-store = { git = "https://github.com/Th0rgal/open_oura", rev = "ef5d6c3ac1b22e320a096dcfe4480fc10907ef6f" }
 oura-summary = { path = "../oura-summary" }
 oura-dna = { path = "../oura-dna" }
 clap = { version = "4", features = ["derive", "env"] }
@@ -42,6 +42,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 getrandom = "0.3"
 tch = { version = "=0.22.0", optional = true } # pinned to libtorch 2.9.0 (repo venv)
+wry = { version = "0.57", optional = true }
+tao = { version = "0.37", optional = true }
 
 [features]
 default = ["ble"]
@@ -51,6 +53,7 @@ default = ["ble"]
 # while the ring commands (scan, pair, sync, live-hr, feature-mode, rdata, viz, game,
 # …) are compiled out and report a clear error at runtime.
 ble = ["dep:oura-link"]
+appimage = ["dep:wry", "dep:tao"]
 # Run the activity model in-process via LibTorch instead of shelling out to
 # tools/run_activity_model.py. On Apple Silicon the only libtorch is the pip
 # wheel, so the repo venv is aligned to torch 2.9.0 — the exact version tch 0.22

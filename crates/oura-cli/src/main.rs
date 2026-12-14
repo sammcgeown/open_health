@@ -22,10 +22,13 @@ mod commands;
 mod dashboard;
 mod dna;
 mod ingest;
+mod ingest_store;
 mod models;
 mod push;
 #[cfg(feature = "ble")]
 mod game;
+#[cfg(feature = "appimage")]
+mod gui;
 #[cfg(feature = "ble")]
 mod motion_server;
 mod pyrunner;
@@ -68,6 +71,30 @@ fn local_tz_offset_hours() -> f64 {
             .filter(|h| h.is_finite() && (-24.0..=24.0).contains(h))
             .unwrap_or(0.0)
     }
+}
+
+/// Find an available TCP port starting from `start`.
+/// Wait for the dashboard on `port` to answer, then run the native window on this
+/// thread until it is closed.
+#[cfg(feature = "appimage")]
+async fn open_desktop_window(port: u16) -> Result<()> {
+    let url = format!("http://127.0.0.1:{port}");
+    for _ in 0..50 {
+        if ureq::get(&url).call().is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    gui::run(&url, "Open Health")
+}
+
+fn find_available_port(start: u16) -> u16 {
+    for port in start..start.saturating_add(50) {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    start
 }
 
 /// Read sleep/HR/activity signals straight from an Oura ring (Ring 3/4/5).
@@ -286,6 +313,9 @@ enum Command {
             value_delimiter = ','
         )]
         allowed_host: Vec<String>,
+        /// Open in native embedded desktop window (no browser required).
+        #[arg(long)]
+        gui: bool,
         /// Timezone offset (hours from UTC) for displayed times.
         #[arg(long, default_value_t = local_tz_offset_hours(), value_parser = parse_tz_offset, allow_hyphen_values = true)]
         tz_offset: f64,
@@ -409,6 +439,34 @@ enum Command {
         /// Run one sync → push cycle and exit (non-zero if a step failed).
         #[arg(long)]
         once: bool,
+    },
+    /// Launch the native Open Health desktop application.
+    #[cfg(feature = "appimage")]
+    App {
+        /// Local HTTP port.
+        #[arg(long, default_value_t = 8090)]
+        port: u16,
+        /// Timezone offset (hours from UTC) for displayed times.
+        #[arg(long, default_value_t = local_tz_offset_hours(), value_parser = parse_tz_offset, allow_hyphen_values = true)]
+        tz_offset: f64,
+        /// Sex for the cardiovascular-age model: M | F | O.
+        #[arg(long, default_value = "M")]
+        sex: String,
+        /// Age (years) for the CVA model.
+        #[arg(long, default_value_t = 30.0)]
+        age: f64,
+        /// Height (meters) for the CVA model.
+        #[arg(long, default_value_t = 1.78)]
+        height: f64,
+        /// Weight (kg) for the CVA model.
+        #[arg(long, default_value_t = 75.0)]
+        weight: f64,
+        /// Directory to read genome `*.vcf.gz` files from for the /dna explorer.
+        #[arg(long, value_name = "DIR")]
+        dna_files: Option<PathBuf>,
+        /// Directory to scan for local blood report PDFs named `blood *.pdf`.
+        #[arg(long, value_name = "DIR")]
+        blood_files: Option<PathBuf>,
     },
 }
 
@@ -661,6 +719,7 @@ async fn main() -> Result<()> {
             port,
             bind,
             allowed_host,
+            gui,
             tz_offset,
             sex,
             age,
@@ -691,9 +750,12 @@ async fn main() -> Result<()> {
                 })?),
                 None => None,
             };
-            dashboard::serve(dashboard::ServeOptions {
+            // The desktop window needs a free local port; the browser dashboard keeps
+            // the one asked for and fails loudly if it is taken.
+            let bind_port = if *gui { find_available_port(*port) } else { *port };
+            let server = dashboard::serve(dashboard::ServeOptions {
                 bind: *bind,
-                port: *port,
+                port: bind_port,
                 db: cli.db.clone(),
                 tz: *tz_offset,
                 name: cli.name.clone(),
@@ -707,8 +769,63 @@ async fn main() -> Result<()> {
                     dna: !*disable_dna,
                 },
                 seed,
-            })
-            .await
+            });
+
+            #[cfg(feature = "appimage")]
+            if *gui {
+                tokio::spawn(server);
+                return open_desktop_window(bind_port).await;
+            }
+
+            #[cfg(not(feature = "appimage"))]
+            if *gui {
+                return Err(anyhow!(
+                    "CLI was compiled without GUI support (missing --features appimage)"
+                ));
+            }
+
+            server.await
+        }
+        #[cfg(feature = "appimage")]
+        Command::App {
+            port,
+            tz_offset,
+            sex,
+            age,
+            height,
+            weight,
+            dna_files,
+            blood_files,
+        } => {
+            let seed = dashboard::Demographics {
+                sex: sex.chars().next().unwrap_or('M').to_ascii_uppercase(),
+                age: *age,
+                height_m: *height,
+                weight_kg: *weight,
+                ring_size: 10.0,
+            };
+            dna::set_genomes_dir(dna_files.clone());
+            blood::set_files_dir(blood_files.clone());
+
+            let bind_port = find_available_port(*port);
+            tokio::spawn(dashboard::serve(dashboard::ServeOptions {
+                bind: std::net::Ipv4Addr::LOCALHOST.into(),
+                port: bind_port,
+                db: cli.db.clone(),
+                tz: *tz_offset,
+                name: cli.name.clone(),
+                key_file: cli.key_file.clone(),
+                allowed_hosts: Vec::new(),
+                ingest_token: None,
+                model_uploads: false,
+                mode: dashboard::ServeMode::Local,
+                pages: dashboard::Pages {
+                    blood: true,
+                    dna: true,
+                },
+                seed,
+            }));
+            open_desktop_window(bind_port).await
         }
         Command::Push {
             server,
@@ -722,8 +839,11 @@ async fn main() -> Result<()> {
             let summary =
                 tokio::task::spawn_blocking(move || push::run(&db, &server, &token)).await??;
             println!(
-                "pushed {} serial(s): {} new event(s), {} new reading(s)",
-                summary.serials, summary.events_inserted, summary.readings_inserted
+                "pushed {} serial(s): {} new event(s), {} new reading(s), {} new clock anchor(s)",
+                summary.serials,
+                summary.events_inserted,
+                summary.readings_inserted,
+                summary.phone_anchors_inserted
             );
             Ok(())
         }
@@ -1301,10 +1421,10 @@ async fn cmd_sync(cli: &Cli, key: &Option<[u8; 16]>, sync_time: bool) -> Result<
         next_cursor
     );
 
-    // Same anchor the iOS sync writes (oura-core `phone_anchor_event`): without it a
+    // Same fallback anchor the iOS sync writes (`phone_anchors` table): without it a
     // CLI-synced DB has no wall-clock point on the near side of a battery brownout.
-    if let Some(anchor) = phone_anchor_event(events_synced, next_cursor) {
-        if let Err(e) = store.insert_event(&serial, &anchor) {
+    if let Some((ring_ds, now)) = phone_anchor_coords(events_synced, next_cursor) {
+        if let Err(e) = store.insert_phone_anchor(&serial, ring_ds, now) {
             eprintln!("  … phone anchor not saved: {e}");
         }
     }
@@ -1337,13 +1457,9 @@ async fn cmd_sync(cli: &Cli, key: &Option<[u8; 16]>, sync_time: bool) -> Result<
     Ok(())
 }
 
-/// A synthetic `time_sync` (0x42) row pairing the newest drained ring timestamp with
-/// the host clock; body and decoded shape match oura-core's phone anchor.
+/// Pair the newest drained ring timestamp with the host clock for `phone_anchors`.
 #[cfg_attr(not(feature = "ble"), allow(dead_code))]
-fn phone_anchor_event(
-    events_synced: u32,
-    next_cursor: u32,
-) -> Option<oura_protocol::events::RingEvent> {
+fn phone_anchor_coords(events_synced: u32, next_cursor: u32) -> Option<(u32, u32)> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -1351,15 +1467,7 @@ fn phone_anchor_event(
     if events_synced == 0 || next_cursor == 0 {
         return None;
     }
-    let mut body = now.to_le_bytes().to_vec();
-    body.extend_from_slice(b"phone");
-    Some(oura_protocol::events::RingEvent {
-        tag: 0x42,
-        name: oura_protocol::events::event_name(0x42),
-        timestamp: next_cursor - 1,
-        body,
-        decoded: Some(serde_json::json!({ "unix_time": now, "source": "phone" })),
-    })
+    Some((next_cursor - 1, now))
 }
 
 #[cfg(feature = "ble")]

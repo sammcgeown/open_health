@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use oura_store::storage::{IngestEvent, IngestReading};
+use crate::ingest_store::{IngestEvent, IngestPhoneAnchor, IngestReading};
 
 /// `GET /api/ingest/state` response: the server's per-serial watermarks plus the
 /// server's decoder version (the client refuses to push across a version mismatch).
@@ -29,6 +29,10 @@ pub struct Watermarks {
     pub events: i64,
     #[serde(default)]
     pub readings: i64,
+    /// Absent from a server built before phone anchors travelled: 0, so the client
+    /// sends them all and the server's unique key drops any it already has.
+    #[serde(default)]
+    pub phone_anchors: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +106,34 @@ impl ReadingRow {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhoneAnchorRow {
+    pub source_id: i64,
+    pub ring_timestamp: i64,
+    pub unix_time: i64,
+    pub captured_unix: i64,
+}
+
+impl PhoneAnchorRow {
+    pub fn from_store(a: IngestPhoneAnchor) -> Self {
+        Self {
+            source_id: a.source_id,
+            ring_timestamp: a.ring_timestamp,
+            unix_time: a.unix_time,
+            captured_unix: a.captured_unix,
+        }
+    }
+
+    pub fn into_store(self) -> IngestPhoneAnchor {
+        IngestPhoneAnchor {
+            source_id: self.source_id,
+            ring_timestamp: self.ring_timestamp,
+            unix_time: self.unix_time,
+            captured_unix: self.captured_unix,
+        }
+    }
+}
+
 /// A chunk of event rows (`POST /api/ingest/events`). `decoder_version` lets the
 /// server reject a mismatched client with 409 before writing anything.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +148,15 @@ pub struct ReadingChunk {
     pub serial: String,
     pub decoder_version: i64,
     pub rows: Vec<ReadingRow>,
+}
+
+/// `POST /api/ingest/phone-anchors`: the phone/host clock points `RingClock` dates
+/// nights by.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhoneAnchorChunk {
+    pub serial: String,
+    pub decoder_version: i64,
+    pub rows: Vec<PhoneAnchorRow>,
 }
 
 /// `POST /api/ingest/device`: device identity, the Mac's last-sync time (for the

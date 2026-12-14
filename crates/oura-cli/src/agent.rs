@@ -309,9 +309,10 @@ async fn cycle(opts: &AgentOpts) -> Outcome {
     match tokio::task::spawn_blocking(move || push_once(&db, &server, &token)).await {
         Ok(Ok(s)) => {
             tracing::info!(
-                "push: {} new event(s), {} new reading(s) across {} serial(s)",
+                "push: {} new event(s), {} new reading(s), {} new clock anchor(s) across {} serial(s)",
                 s.events_inserted,
                 s.readings_inserted,
+                s.phone_anchors_inserted,
                 s.serials
             );
             parts.push(match s.events_inserted + s.readings_inserted {

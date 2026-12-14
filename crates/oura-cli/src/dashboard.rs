@@ -30,7 +30,10 @@ use tokio::net::TcpListener;
 use oura_store::Store;
 
 use crate::commands::{CommandQueue, EnqueueError, Kind};
-use crate::ingest::{DeviceChunk, EventChunk, EventRow, ReadingChunk, ReadingRow};
+use crate::ingest::{
+    DeviceChunk, EventChunk, EventRow, PhoneAnchorChunk, PhoneAnchorRow, ReadingChunk, ReadingRow,
+};
+use crate::ingest_store::{IngestDb, Table};
 
 use oura_summary::{
     bedtime_overrides_path, feature_modes_path, profile_path, write_bedtime_override, ModelInputs,
@@ -453,7 +456,14 @@ pub struct ServeOptions {
 #[derive(Clone)]
 struct IngestConfig {
     token: Arc<String>,
-    store: Arc<Mutex<Store>>,
+    store: Arc<Mutex<IngestStores>>,
+}
+
+/// The ring-data store (schema, migrations, decoder version) and the ingest rows
+/// connection, both on the one server `oura.db`.
+struct IngestStores {
+    store: Store,
+    rows: IngestDb,
 }
 
 pub async fn serve(opts: ServeOptions) -> Result<()> {
@@ -485,10 +495,12 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
             if token.is_empty() {
                 return Err(anyhow!("ingest token is empty"));
             }
+            // Store first: it creates and migrates the tables the rows connection writes.
             let store = Store::open(&db).context("opening store for ingest")?;
+            let rows = IngestDb::open(&db)?;
             Some(IngestConfig {
                 token: Arc::new(token),
-                store: Arc::new(Mutex::new(store)),
+                store: Arc::new(Mutex::new(IngestStores { store, rows })),
             })
         }
         None => None,
@@ -631,6 +643,7 @@ fn router(state: AppState) -> Router {
             .route("/api/ingest/state", get(api_ingest_state))
             .route("/api/ingest/events", post(api_ingest_events))
             .route("/api/ingest/readings", post(api_ingest_readings))
+            .route("/api/ingest/phone-anchors", post(api_ingest_phone_anchors))
             .route("/api/ingest/device", post(api_ingest_device))
             .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
         app = app.merge(ingest);
@@ -855,7 +868,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// Run a blocking closure with the shared ingest store locked. `None` state → 404.
 async fn with_ingest_store<F>(st: &AppState, f: F) -> Response
 where
-    F: FnOnce(&Store) -> (StatusCode, Value) + Send + 'static,
+    F: FnOnce(&IngestStores) -> (StatusCode, Value) + Send + 'static,
 {
     let Some(ingest) = st.ingest.clone() else {
         return resp(StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec());
@@ -878,20 +891,18 @@ where
 
 /// `GET /api/ingest/state` — the server's decoder version and per-serial watermarks.
 async fn api_ingest_state(State(st): State<AppState>) -> Response {
-    with_ingest_store(&st, |store| {
+    with_ingest_store(&st, |s| {
         let build = || -> anyhow::Result<Value> {
             let mut serials = serde_json::Map::new();
-            for serial in store.device_serials()? {
-                serials.insert(
-                    serial.clone(),
-                    json!({
-                        "events": store.ingest_watermark(&serial, "events")?,
-                        "readings": store.ingest_watermark(&serial, "readings")?,
-                    }),
-                );
+            for serial in s.store.device_serials()? {
+                let mut marks = serde_json::Map::new();
+                for table in [Table::Events, Table::Readings, Table::PhoneAnchors] {
+                    marks.insert(table.name().into(), s.rows.watermark(&serial, table.name())?.into());
+                }
+                serials.insert(serial, Value::Object(marks));
             }
             Ok(json!({
-                "decoder_version": store.decoder_version()?,
+                "decoder_version": s.store.decoder_version()?,
                 "serials": serials,
             }))
         };
@@ -912,8 +923,8 @@ async fn api_ingest_events(State(st): State<AppState>, body: Bytes) -> Response 
         Ok(c) => c,
         Err(e) => return ingest_bad_request(&e.to_string()),
     };
-    with_ingest_store(&st, move |store| {
-        if let Some(r) = decoder_guard(store, chunk.decoder_version) {
+    with_ingest_store(&st, move |s| {
+        if let Some(r) = decoder_guard(&s.store, chunk.decoder_version) {
             return r;
         }
         let rows = match chunk
@@ -925,7 +936,7 @@ async fn api_ingest_events(State(st): State<AppState>, body: Bytes) -> Response 
             Ok(r) => r,
             Err(e) => return ingest_error(&e.to_string()),
         };
-        match store.ingest_events(&chunk.serial, &rows) {
+        match s.rows.ingest_events(&chunk.serial, &rows) {
             Ok((inserted, watermark)) => ingest_ack(inserted, watermark),
             Err(e) => ingest_error(&e.to_string()),
         }
@@ -939,12 +950,32 @@ async fn api_ingest_readings(State(st): State<AppState>, body: Bytes) -> Respons
         Ok(c) => c,
         Err(e) => return ingest_bad_request(&e.to_string()),
     };
-    with_ingest_store(&st, move |store| {
-        if let Some(r) = decoder_guard(store, chunk.decoder_version) {
+    with_ingest_store(&st, move |s| {
+        if let Some(r) = decoder_guard(&s.store, chunk.decoder_version) {
             return r;
         }
         let rows: Vec<_> = chunk.rows.into_iter().map(ReadingRow::into_store).collect();
-        match store.ingest_readings(&chunk.serial, &rows) {
+        match s.rows.ingest_readings(&chunk.serial, &rows) {
+            Ok((inserted, watermark)) => ingest_ack(inserted, watermark),
+            Err(e) => ingest_error(&e.to_string()),
+        }
+    })
+    .await
+}
+
+/// `POST /api/ingest/phone-anchors` — insert phone clock anchors and advance the
+/// watermark.
+async fn api_ingest_phone_anchors(State(st): State<AppState>, body: Bytes) -> Response {
+    let chunk: PhoneAnchorChunk = match serde_json::from_slice(&body) {
+        Ok(c) => c,
+        Err(e) => return ingest_bad_request(&e.to_string()),
+    };
+    with_ingest_store(&st, move |s| {
+        if let Some(r) = decoder_guard(&s.store, chunk.decoder_version) {
+            return r;
+        }
+        let rows: Vec<_> = chunk.rows.into_iter().map(PhoneAnchorRow::into_store).collect();
+        match s.rows.ingest_phone_anchors(&chunk.serial, &rows) {
             Ok((inserted, watermark)) => ingest_ack(inserted, watermark),
             Err(e) => ingest_error(&e.to_string()),
         }
@@ -959,8 +990,8 @@ async fn api_ingest_device(State(st): State<AppState>, body: Bytes) -> Response 
         Err(e) => return ingest_bad_request(&e.to_string()),
     };
     let db = st.db.clone();
-    with_ingest_store(&st, move |store| {
-        if let Err(e) = store.ingest_device(
+    with_ingest_store(&st, move |s| {
+        if let Err(e) = s.rows.ingest_device(
             &chunk.serial,
             chunk.hardware_id.as_deref(),
             chunk.firmware.as_deref(),

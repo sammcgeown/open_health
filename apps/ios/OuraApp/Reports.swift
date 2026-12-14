@@ -1,7 +1,7 @@
 import SwiftUI
 
 // Full-page, research-grade sleep & activity reports — the iOS counterpart to the web
-// dashboard's `sleepReport`/`activityReport` (see docs/clients-web-and-ios.md). The raw
+// dashboard's `sleepReport`/`activityReport` (see docs/clients.md). The raw
 // per-night signal series arrive from build_summary (NightRow.series); the hypnogram is
 // the on-device SleepNet output (NightRow.stages, TORCH build). Sleep metrics + debt are
 // computed here in Swift, mirroring crates/oura-summary so both clients agree.
@@ -90,15 +90,15 @@ enum Sleep {
               zip(timestamps, timestamps.dropFirst()).allSatisfy({ $0 < $1 }) else { return nil }
         // SleepNet stamps each epoch with its END time: the first output is start+30 s
         // and the last lands on (or just past) the bedtime end. Epoch k covers
-        // (t-30 s, t]; reading t as the start left epoch 0 unknown and dropped the
-        // last one, so every night was reported incomplete. Mirrors
-        // tools/sleep_inputs.py.
+        // (t-30 s, t]; snap to the nearest 30 s grid cell so ±1 ms timestamp jitter
+        // (29999/30001 ms gaps) does not shift every subsequent epoch by a cell.
+        // Mirrors tools/sleep_inputs.py (open_oura #39).
         let span = endMs - startMs
         var aligned = Array(repeating: 0, count: max(1, Int((span + 29_999) / 30_000)))
         for (timestamp, stage) in zip(timestamps, stages) {
-            guard timestamp > startMs else { continue }
-            let index = Int((timestamp - startMs - 1) / 30_000)
-            if index < aligned.count { aligned[index] = stage }
+            guard timestamp > startMs, timestamp <= endMs + 45_000 else { continue }
+            let index = Int((timestamp - startMs + 15_000) / 30_000) - 1
+            if index >= 0 && index < aligned.count { aligned[index] = stage }
         }
         return aligned
     }

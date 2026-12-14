@@ -15,8 +15,10 @@ use serde::Serialize;
 use oura_store::Store;
 
 use crate::ingest::{
-    DeviceChunk, EventChunk, EventRow, IngestAck, ReadingChunk, ReadingRow, StateResponse,
+    DeviceChunk, EventChunk, EventRow, IngestAck, PhoneAnchorChunk, PhoneAnchorRow,
+    ReadingChunk, ReadingRow, StateResponse,
 };
+use crate::ingest_store::{IngestDb, Table};
 
 /// Rows per POST. Event bodies are tens of bytes, so ~2000 rows is a small request
 /// well under the server's ingest body limit.
@@ -26,6 +28,7 @@ const CHUNK_ROWS: usize = 2_000;
 pub struct PushSummary {
     pub events_inserted: u32,
     pub readings_inserted: u32,
+    pub phone_anchors_inserted: u32,
     pub serials: usize,
 }
 
@@ -37,6 +40,7 @@ pub fn run(db: &Path, server: &str, token: &str) -> Result<PushSummary> {
     let store = Store::open_read_only(db)
         .with_context(|| format!("opening {} read-only", db.display()))?;
     let local_version = store.decoder_version()?;
+    let rows_db = IngestDb::open_read_only(db)?;
 
     let state: StateResponse = client.get_json("/api/ingest/state")?;
     if state.decoder_version != local_version {
@@ -54,9 +58,9 @@ pub fn run(db: &Path, server: &str, token: &str) -> Result<PushSummary> {
 
         // If the local DB was rebuilt (local max below the server watermark), restart
         // from 0 — dedup on the server makes the resend harmless.
-        let mut after = start_cursor(wm.events, store.max_event_id(&serial)?);
+        let mut after = start_cursor(wm.events, rows_db.max_id(Table::Events, &serial)?);
         loop {
-            let rows = store.events_since(&serial, after, CHUNK_ROWS)?;
+            let rows = rows_db.events_since(&serial, after, CHUNK_ROWS)?;
             if rows.is_empty() {
                 break;
             }
@@ -72,9 +76,9 @@ pub fn run(db: &Path, server: &str, token: &str) -> Result<PushSummary> {
             after = ack.watermark.max(last);
         }
 
-        let mut after = start_cursor(wm.readings, store.max_reading_id(&serial)?);
+        let mut after = start_cursor(wm.readings, rows_db.max_id(Table::Readings, &serial)?);
         loop {
-            let rows = store.readings_since(&serial, after, CHUNK_ROWS)?;
+            let rows = rows_db.readings_since(&serial, after, CHUNK_ROWS)?;
             if rows.is_empty() {
                 break;
             }
@@ -87,6 +91,27 @@ pub fn run(db: &Path, server: &str, token: &str) -> Result<PushSummary> {
             let ack: IngestAck = client.post_json("/api/ingest/readings", &chunk)?;
             ack_ok(&ack, "readings")?;
             summary.readings_inserted += ack.inserted;
+            after = ack.watermark.max(last);
+        }
+
+        // Phone anchors date most nights on the server; without them its sleep times
+        // are guesses.
+        let mut after =
+            start_cursor(wm.phone_anchors, rows_db.max_id(Table::PhoneAnchors, &serial)?);
+        loop {
+            let rows = rows_db.phone_anchors_since(&serial, after, CHUNK_ROWS)?;
+            if rows.is_empty() {
+                break;
+            }
+            let last = rows.last().map(|r| r.source_id).unwrap_or(after);
+            let chunk = PhoneAnchorChunk {
+                serial: serial.clone(),
+                decoder_version: local_version,
+                rows: rows.into_iter().map(PhoneAnchorRow::from_store).collect(),
+            };
+            let ack: IngestAck = client.post_json("/api/ingest/phone-anchors", &chunk)?;
+            ack_ok(&ack, "phone anchors")?;
+            summary.phone_anchors_inserted += ack.inserted;
             after = ack.watermark.max(last);
         }
     }
