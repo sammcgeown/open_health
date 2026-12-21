@@ -1283,6 +1283,11 @@ async fn api_config(State(st): State<AppState>) -> Response {
         "live_hr": remote.is_none(),
         "ring_key": remote.is_none(),
         "agent": remote.map(|q| q.agent_status()),
+        // which build is serving: the footer shows it (build.rs: OURA_BUILD_COMMIT)
+        "build": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "commit": option_env!("OURA_BUILD_COMMIT"),
+        },
     }))
 }
 

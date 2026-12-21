@@ -60,6 +60,7 @@ async function loadConfig() {
 
 function applyConfig() {
   const show = (id, on) => { const n = $(id); if (n) n.hidden = !on; };
+  showBuild(SERVER.build);
   show("dna-link", SERVER.pages.dna);
   show("blood-link", SERVER.pages.blood);
   show("live-panel", SERVER.live_hr);
@@ -2343,6 +2344,17 @@ function renderActions(d) {
     b.hidden = true;
   }
   $("foot-meta").textContent = `${dev.nights || 0} nights · ${(dev.total_events || 0).toLocaleString()} events`;
+}
+
+// Which build is serving, next to the footer stats: the short commit (the image tag
+// is the full one, in the tooltip), or the crate version when the build has none.
+function showBuild(build) {
+  const n = $("foot-build");
+  if (!n || !build) return;
+  const commit = build.commit || "";
+  n.textContent = commit ? `build ${commit.slice(0, 7)}` : `v${build.version}`;
+  n.title = commit ? `open_health ${build.version} · commit ${commit}` : `open_health ${build.version}`;
+  n.hidden = false;
 }
 
 // ── low ring battery: banner + browser notification ────────────────────────

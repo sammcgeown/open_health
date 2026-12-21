@@ -152,6 +152,10 @@ which is why Oura's own app has no per-night HRV trend either.
   on a server, Sync and capability toggles become commands for the Mac agent
   (`commands.rs`), and live HR and the ring-key tools are off. Server-only by design:
   the native apps talk to the ring themselves.
+- **Build in the footer** (`GET /api/config` → `build`): the short commit the server was
+  built from, next to the nights/events stats, to tell which image is running. Stamped
+  by `crates/oura-cli/build.rs` from git, or from `OURA_BUILD_SHA` in the image build.
+  Server-only by design: the native apps show their own version in the OS.
 - **`--disable-blood` / `--disable-dna`**: remove those pages. Neither page exists on
   the native clients.
 - **Models panel** (`GET /api/models`, `POST|DELETE /api/models/file`,

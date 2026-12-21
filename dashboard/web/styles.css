@@ -762,7 +762,8 @@ body.page-open { overflow: hidden; }
   margin-top: 32px; padding-top: 20px; border-top: 1px solid var(--line-soft);
   font-size: 12px; color: var(--faint);
 }
-#foot-meta { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.foot-stats { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+#foot-meta:not(:empty) + #foot-build::before { content: " · "; }
 
 /* ── skeleton loading ───────────────────────────────────── */
 .skeleton { position: relative; overflow: hidden; background: var(--surface-2); }

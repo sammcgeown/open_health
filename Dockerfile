@@ -17,6 +17,9 @@ FROM rust:${RUST_VERSION}-${DEBIAN} AS build
 # Fat LTO (the workspace release profile) needs >2 GiB to link. On a small builder
 # (e.g. the default podman/Docker Desktop VM) pass --build-arg CARGO_PROFILE_RELEASE_LTO=thin.
 ARG CARGO_PROFILE_RELEASE_LTO=true
+# The commit being built, for the dashboard footer (crates/oura-cli/build.rs). The
+# context has no .git, so CI passes it: --build-arg OURA_BUILD_SHA=$(git rev-parse HEAD)
+ARG OURA_BUILD_SHA=
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
@@ -25,7 +28,7 @@ COPY dashboard/web dashboard/web
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=locked \
-    cargo build --release --locked -p oura-cli --no-default-features \
+    OURA_BUILD_SHA="$OURA_BUILD_SHA" cargo build --release --locked -p oura-cli --no-default-features \
  && install -Dm755 target/release/oura /out/oura
 
 # ------------------------------------------------- 2. NSSA custom ops (native C)
