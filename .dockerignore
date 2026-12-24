@@ -26,6 +26,9 @@
 **/feature_modes.json
 **/bedtime_overrides.json
 **/nssa_cache.json
+**/activity_cache.json
+**/cva_cache.json
+**/summary_cache.json
 **/__pycache__
 **/target
 tools/frida

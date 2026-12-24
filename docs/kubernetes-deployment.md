@@ -59,7 +59,8 @@ There were three options:
 | `readings` of kind research-marker | dashboard | **server only** | — |
 | `feature_modes.json` | `oura sync`, feature toggle | Mac → server | push (whole file) |
 | `profile.json`, `bedtime_overrides.json` | dashboard | **server only** | — |
-| `nssa_cache.json` | sleep runner | server (cache, rebuildable) | — |
+| `nssa_cache.json`, `activity_cache.json`, `cva_cache.json` | model runners | server (cache, rebuildable) | — |
+| `summary_cache.json` | dashboard | server (cache, rebuildable) | — |
 | `oura.key` (ring auth key) | pairing | **Mac only — never pushed** | — |
 | Oura model files | you | server, read-only volume | provisioned once |
 

@@ -163,6 +163,15 @@ which is why Oura's own app has no per-night HRV trend either.
   `--allow-model-upload` uploads, deletes and re-points slots (`models.json`, read by
   `tools/_common.py::resolve_model`). Server-only by design: the native apps bundle
   their mobile `.ptl` models at build time and have no models folder to manage.
+- **Summary cache and background rebuild** (`crates/oura-cli/src/summary_cache.rs`):
+  the server keeps the last summary in memory and in `summary_cache.json`, keyed by
+  every input (file mtimes, the DB's insert high-water marks, decoder version, binary
+  and runner code), and rebuilds it in the background once a sync or push has settled,
+  so a page load serves it instead of recomputing. The Python runners cache their own
+  per-input results next to the DB (`activity_cache.json` per day, `cva_cache.json` per
+  day and for the all-segments estimate, `nssa_cache.json` per night, which a cached
+  night now finds without re-running the IBI correction). Server-only: the native apps
+  compute on demand on the device.
 
 ### Not on Android yet
 

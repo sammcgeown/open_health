@@ -49,6 +49,9 @@ tools/frida/*.compiled.js
 profile.json
 feature_modes.json
 nssa_cache.json
+activity_cache.json
+cva_cache.json
+summary_cache.json
 
 # Python research/test bytecode
 __pycache__/

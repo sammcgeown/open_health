@@ -10,7 +10,7 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use anyhow::{anyhow, Context, Result};
@@ -35,10 +35,7 @@ use crate::ingest::{
 };
 use crate::ingest_store::{IngestDb, Table};
 
-use oura_summary::{
-    bedtime_overrides_path, feature_modes_path, profile_path, write_bedtime_override, ModelInputs,
-    ModelOutputs, ModelRunner,
-};
+use oura_summary::{profile_path, write_bedtime_override, ModelInputs, ModelOutputs, ModelRunner};
 // Re-exported so `dashboard::Demographics` (main.rs) and the profile/feature
 // handlers keep working after the summary logic moved into `oura-summary`.
 pub use oura_summary::{read_profile, write_feature_mode, write_profile, Demographics};
@@ -307,85 +304,81 @@ fn build_summary(db: &Path, tz: f64) -> Result<Value> {
 }
 
 // ── summary cache ─────────────────────────────────────────────────────────────
-// build_summary spawns torch subprocesses (~seconds); without a cache every page
-// load re-pays that. We memoise the last result and reuse it until the inputs
-// change — the DB (a sync appends events) or profile.json (an edit changes the CVA
-// inputs / weight-based kcal). Both are cheap mtime stats, so a sync or profile
-// edit transparently invalidates the cache with no explicit wiring.
-struct SummaryCache {
-    db: PathBuf,
-    tz: f64,
-    token: CacheToken, // (db, profile.json, feature_modes.json, bedtime_overrides.json) mtimes
-    value: Arc<Value>,
-}
+// build_summary spawns torch subprocesses (~seconds); summary_cache keeps the result
+// (memory + summary_cache.json) until an input changes, and the warmer below rebuilds
+// it in the background once new data has landed, so a page load is a lookup.
 
-type CacheToken = (
-    Option<SystemTime>,
-    Option<SystemTime>,
-    Option<SystemTime>,
-    Option<SystemTime>,
-    i64,
-    Option<SystemTime>,
-);
-
-/// mtimes of every input the summary depends on plus the store decoder version — any
-/// change rebuilds it. Covers a sync (oura.db), a profile edit (profile.json), a
-/// feature toggle (feature_modes.json), a manual bedtime adjustment
-/// (bedtime_overrides.json), historical decode migrations, and the models directory
-/// (an upload, delete or slot change renames a file into it, bumping its mtime).
-fn summary_token(db: &Path) -> CacheToken {
-    (
-        mtime(db),
-        mtime(&profile_path(db)),
-        mtime(&feature_modes_path(db)),
-        mtime(&bedtime_overrides_path(db)),
+fn summary_token(db: &Path) -> crate::summary_cache::Token {
+    let repo = repo_root();
+    crate::summary_cache::Token::read(
+        db,
+        repo.as_deref(),
+        crate::models::models_dir(repo.as_deref()).as_deref(),
         oura_store::storage::DECODER_VERSION,
-        crate::models::models_dir(repo_root().as_deref()).and_then(|d| mtime(&d)),
     )
 }
 
-fn summary_cache() -> &'static Mutex<Option<SummaryCache>> {
-    static C: OnceLock<Mutex<Option<SummaryCache>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(None))
-}
-
-fn mtime(p: &Path) -> Option<SystemTime> {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok()
-}
-
-/// Cached `build_summary`: recompute only when oura.db, profile.json, or
-/// feature_modes.json changes.
-fn cached_summary(db: &Path, tz: f64) -> Result<Arc<Value>> {
+/// Cached `build_summary`: recompute only when one of its inputs changed.
+fn cached_summary(db: &Path, tz: f64) -> Result<crate::summary_cache::Summary> {
     let _ = oura_store::storage::Store::migrate_if_writable(db);
+    crate::summary_cache::get_or_build(db, tz, || summary_token(db), || build_summary(db, tz))
+}
+
+/// How often the warmer looks for changed inputs. A push or sync arrives as a burst of
+/// writes; a rebuild starts once the inputs have held still for one whole interval, so
+/// it runs once per sync rather than once per chunk.
+const WARM_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Keep the summary built: poll the inputs and rebuild when they changed and have
+/// settled. Every writer counts the same way — a local sync, an agent push, a profile
+/// or bedtime edit, a model upload, the CLI in another process — with no wiring per
+/// handler. A build that fails is not retried until the inputs change again.
+fn spawn_summary_warmer(db: PathBuf, default_tz: f64) {
+    tokio::spawn(async move {
+        let mut seen: Option<crate::summary_cache::Token> = None;
+        let mut failed: Option<(crate::summary_cache::Token, f64)> = None;
+        loop {
+            let db = db.clone();
+            let (s, f) = (seen.take(), failed.take());
+            match tokio::task::spawn_blocking(move || warm_tick(&db, default_tz, s, f)).await {
+                Ok((s, f)) => (seen, failed) = (s, f),
+                Err(e) => tracing::warn!("summary warmer: {e}"),
+            }
+            tokio::time::sleep(WARM_POLL).await;
+        }
+    });
+}
+
+type Warm = (
+    Option<crate::summary_cache::Token>,
+    Option<(crate::summary_cache::Token, f64)>,
+);
+
+fn warm_tick(
+    db: &Path,
+    default_tz: f64,
+    seen: Option<crate::summary_cache::Token>,
+    failed: Option<(crate::summary_cache::Token, f64)>,
+) -> Warm {
     let token = summary_token(db);
-    if let Some(c) = summary_cache().lock().unwrap().as_ref() {
-        if c.db == db && c.tz == tz && c.token == token {
-            return Ok(c.value.clone());
+    let tz = crate::summary_cache::last_tz(db).unwrap_or(default_tz);
+    let settled = seen.as_ref() == Some(&token);
+    if crate::summary_cache::is_fresh(db, tz, &token)
+        || failed.as_ref() == Some(&(token.clone(), tz))
+        // still changing (a sync mid-flight): look again next poll. The very first
+        // tick goes ahead: there is nothing to show yet, and a matching disk copy
+        // loads without a build.
+        || (!settled && seen.is_some())
+    {
+        return (Some(token), failed);
+    }
+    match cached_summary(db, tz) {
+        Ok(_) => (Some(token), None),
+        Err(e) => {
+            tracing::warn!("background summary build failed: {e}");
+            (Some(token.clone()), Some((token, tz)))
         }
     }
-    // build outside the lock so concurrent first-loads don't serialise on it
-    let value = Arc::new(build_summary(db, tz)?);
-    // re-stat the inputs: if any changed while we were building (e.g. a sync landed),
-    // the result may predate that change — don't cache it, so the next request
-    // rebuilds against the new state instead of serving stale data.
-    let token_after = summary_token(db);
-    if token_after == token {
-        let mut guard = summary_cache().lock().unwrap();
-        // don't clobber a fresher entry a concurrent build already stored (compare
-        // the DB mtime, which a sync advances)
-        let newer_exists = guard
-            .as_ref()
-            .is_some_and(|c| c.db == db && c.tz == tz && c.token.0 > token.0);
-        if !newer_exists {
-            *guard = Some(SummaryCache {
-                db: db.to_path_buf(),
-                tz,
-                token,
-                value: value.clone(),
-            });
-        }
-    }
-    Ok(value)
 }
 
 /// Everything a request handler needs. Cheap to clone (the one allocation, the
@@ -528,6 +521,7 @@ pub async fn serve(opts: ServeOptions) -> Result<()> {
             .map(|h| h.trim().to_string())
             .filter(|h| !h.is_empty()),
     );
+    spawn_summary_warmer(db.clone(), tz);
     let state = AppState {
         db,
         tz,
@@ -1100,11 +1094,12 @@ async fn api_dna_lookup(RawQuery(q): RawQuery) -> Response {
 
 async fn api_summary(State(st): State<AppState>, RawQuery(q): RawQuery) -> Response {
     // building the summary shells out to torch models → off the async executor;
-    // cached so only the first load (or post-sync/edit) pays for it.
+    // cached (and kept built by the warmer) so a load is normally a lookup. The cache
+    // holds the serialized body, sent as is.
     let tz = effective_tz(st.tz, q.as_deref().unwrap_or(""));
     let db = st.db.clone();
     match tokio::task::spawn_blocking(move || cached_summary(&db, tz)).await {
-        Ok(Ok(v)) => json_resp(&v),
+        Ok(Ok(v)) => resp(StatusCode::OK, "application/json", v.to_vec()),
         Ok(Err(e)) => json_resp(&json!({ "error": e.to_string() })),
         Err(e) => json_resp(&json!({ "error": e.to_string() })),
     }

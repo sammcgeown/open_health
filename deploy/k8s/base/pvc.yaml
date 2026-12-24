@@ -1,5 +1,5 @@
 # Server state: oura.db (+ WAL), profile.json, bedtime_overrides.json,
-# feature_modes.json, nssa_cache.json, blood/ and dna/. MUST be block-backed
+# feature_modes.json, the rebuildable *_cache.json files, blood/ and dna/. MUST be block-backed
 # (Longhorn, Ceph RBD, EBS, local-path …), NOT NFS: SQLite WAL needs real locking
 # and shared memory. Uses the cluster's default StorageClass unless an overlay sets
 # storageClassName.

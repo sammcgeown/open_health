@@ -32,6 +32,7 @@ mod gui;
 #[cfg(feature = "ble")]
 mod motion_server;
 mod pyrunner;
+mod summary_cache;
 mod sync_runner;
 mod agent;
 mod battery;
